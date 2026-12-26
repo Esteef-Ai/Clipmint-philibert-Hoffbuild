@@ -8,10 +8,12 @@ change it, and what to do when it gets something wrong.
 1. [Captions](#1-captions)
 2. [Pause cuts and punch-ins](#2-pause-cuts-and-punch-ins)
 3. [Emoji, B-roll and your logo](#3-emoji-b-roll-and-your-logo)
-4. [Setting it all in words](#4-setting-it-all-in-words)
-5. [Fixing a misheard word](#5-fixing-a-misheard-word)
-6. [Why a clip ranked where it did](#6-why-a-clip-ranked-where-it-did)
-7. [What it costs, and when it doesn't run](#7-what-it-costs-and-when-it-doesnt-run)
+4. [Music, sound effects and reactions](#4-music-sound-effects-and-reactions)
+5. [Copying the look of a video you like](#5-copying-the-look-of-a-video-you-like)
+6. [Setting it all in words](#6-setting-it-all-in-words)
+7. [Fixing a misheard word, the title, or the webcam](#7-fixing-a-misheard-word-the-title-or-the-webcam)
+8. [Why a clip ranked where it did](#8-why-a-clip-ranked-where-it-did)
+9. [What it costs, and when it doesn't run](#9-what-it-costs-and-when-it-doesnt-run)
 
 For how the code does all this, see
 [HOW_IT_WORKS.md §7.7 and §7.8](../HOW_IT_WORKS.md#77-the-edit--autoeditpy-captionspy-wordspy-brollpy).
@@ -36,6 +38,11 @@ Pick a style under **Render → Edit → Captions**:
 | **Comic** | Comic-book capitals with a purple outline, the spoken word in gold | 3 |
 | **Off** | No captions | — |
 
+Arabic and Hebrew captions read right to left, with the first word on the
+right. A name or number inside the line, like "GTA 6", keeps its own order.
+A caption line ends at Arabic and Urdu punctuation (`؟ ، ؛ ۔`) the same way it
+does at `? , ;`, so a question and its answer don't share a line (since v1.34.2).
+
 ### Font, colour and placement
 
 Since v1.25.0, three things can be changed on top of any style. The style
@@ -55,6 +62,15 @@ time, the pop, the box.
 - **Placement.** *Auto* is the layout's own place (below). *Top* sits just
   under the hook line, *Middle* in the centre, and *Bottom* in the low spot
   above the apps' buttons, even on the webcam-over-gameplay layout.
+- **Size.** *Small*, *Medium* (the style's own), *Large* or *Huge*. The outline
+  and shadow grow with the words, and a bigger size fits fewer words on a line,
+  so Huge never runs off the side. Or say *"big captions"* or *"small
+  subtitles"*.
+
+Captions are written in the language the whole video was heard in, which the
+first transcription records, rather than guessed again from each clip's few
+seconds of audio. Non-English captions get a bigger speech model
+(large-v3-turbo on an NVIDIA GPU, small on a CPU).
 
 All of it is remembered on this PC, like the style. Clips you already made
 keep their look until you change them.
@@ -63,7 +79,9 @@ The live preview shows the style you picked, in the real typeface, at the
 size and in the place it will be on the clip. Left on **Auto**:
 
 - **Webcam-over-gameplay:** on the seam between the two panels, covering
-  neither your face nor the game.
+  neither your face nor the game. A clip that was not split in two (no
+  webcam found, or your camera fills the frame) has them where the next two
+  lines say.
 - **Face-following or gameplay-only, 9:16:** at about 70% of the height,
   above the band where TikTok, Reels and Shorts draw their own buttons.
 - **Square, 4:5 and 16:9:** a little lower.
@@ -88,7 +106,7 @@ the captions come out as *"bhai ye game kya hai yaar"* rather than
 up, which is what turns गेम into *game* rather than *gem*. Without one, ClipMint
 spells it by rule, which gets common words right and English loanwords only
 roughly. Each word keeps its timing, and a word it got wrong can be fixed like
-any misheard one ([§5](#5-fixing-a-misheard-word)). A clip made before v1.24.1
+any misheard one ([§7](#7-fixing-a-misheard-word-the-title-or-the-webcam)). A clip made before v1.24.1
 switches over the next time it renders again: a trim, a reframe or a caption
 fix.
 
@@ -101,6 +119,36 @@ typeface. It tells a stranger what they are about to see before the moment
 arrives, and it never repeats the title. When the clip opens on a replay of its
 loudest moment, the line goes over the replay too, so it is on screen from the
 first frame. Turning captions **Off** turns the hook line off with them.
+
+Since v1.32.0 you can turn off just the hook line and keep the captions: untick
+**Show the hook line over the first seconds** under the edit, or write *"no hook
+line"* or *"remove the hook text"* in the prompt.
+
+Since v1.40.1 the hook line is left off a clip when it would only repeat what the captions
+are already saying. A hook line you typed yourself always shows.
+
+Also since v1.40.1: to keep the words and lose the dark box behind them, untick **Dark box behind
+the hook line, the title and the Clean captions**, or write *"no black box"*.
+The letters get an outline instead.
+
+### Captions only
+
+Since v1.38.0, **Captions only** at the bottom of the render panel captions a whole
+video and changes nothing else: no cuts, no zooms, no hook line, no clip picking.
+Use it for a video you already edited. The style, font, colours, size and placement
+above all apply. It renders the full length, so a long video takes a while.
+
+### A title across the top instead
+
+Since v1.29.0, ticking **Keep the clip's title across the top the whole time**
+under Render (or writing *"title at the top"*, *"add a title"* or *"title card"*
+in the prompt) puts the clip's **title** in that place instead, for the whole
+clip. Hashtags are left off, and a long title is cut on a word to two lines.
+This one shows with captions off too: you asked for it by name.
+
+The title is burned in when the clip is made. Rename a clip in Boost and the
+picture keeps the old one until you change it with **Text** in the player
+([§7](#7-fixing-a-misheard-word-the-title-or-the-webcam)).
 
 ---
 
@@ -116,11 +164,16 @@ third of your speaking level all the way through. So these are kept:
 - anything on a **stream** shorter than about a second, because a streamer's
   silence is usually the streamer watching the game.
 
+If you asked for a length ("more than a minute"), cutting pauses never takes a
+clip under it. The smallest pauses are put back first.
+
 "Um", "uh", "erm" and "hmm" are cut. "Like" and "you know" aren't: they're
 filler half the time and meaning the other half.
 
 The cold open, where the clip opens on its loudest moment, follows the cuts,
-so it still opens on the right second.
+so it still opens on the right second. Since v1.29.0 it runs 2.5 seconds and
+hands over to the start of the clip through a quick white flash, so it reads as
+a preview rather than the video skipping.
 
 **Punch in on emphasis** (on by default). The frame zooms in a little (1.14×)
 on lines said with emphasis: a reaction phrase like "no way", a line with an
@@ -128,6 +181,30 @@ exclamation mark, or one of the loudest words in the clip. That happens at most
 once every eight seconds or so. On the webcam layout the zoom aims at your
 face. On a face-following clip, jump cuts also alternate between two framings,
 so a cut reads as a new angle rather than a stumble.
+
+**Zooms you place yourself** (since v1.40.0). Punch-ins follow what is said, so gameplay
+nobody talks over never gets one. Press **Zoom** in the player (or **Z**),
+then **Add a zoom here**: a zoom from the second the player is on, two seconds
+long. Choose **1.25×**, **1.5×** or **2×**, set *From* and *Until* (**Now**
+takes the player's second), press **Aim** and click the video where it should
+zoom toward. **Zoom in again** renders the clip with it: the zoom eases in,
+holds, and eases back out. Up to twelve a clip. A zoom placed by hand replaces
+any automatic punch-in at the same time, and your captions and text stay
+sharp on top of it.
+
+**Zoom in on the action** (since v1.40.0, off by default, under Render). For gameplay with no
+webcam, where nobody's words say when to punch in: each clip zooms in gently
+(1.25×) toward where the picture moves most in one place, up to one zoom every
+seven seconds. A camera pan, a cut or a flash moves the whole frame and is
+ignored, as are the HUD along the top and the hands and weapon along the
+bottom. It only runs on the gameplay-only layout, so a webcam panel is never
+zoomed out of the frame. Say *"follow the action"* or *"zoom in on the
+fights"* in the prompt to turn it on. **Find the action** in the Zoom panel
+suggests the same zooms for any clip without rendering, so you can keep,
+move or drop them first. Taking every zoom off a clip in the panel keeps it
+off, even with the switch on.
+
+<img src="../assets/screenshots/19-zoom.png" alt="The clip player with the Zoom panel open: a 1.5x zoom from 6 to 9.5 seconds being aimed, its marker on a blue whale in the game, a 1.25x zoom from 14 to 17.5 seconds, and Add a zoom here and Find the action buttons" width="880">
 
 ---
 
@@ -142,7 +219,9 @@ lines that name something you can film, like *"I moved to Tokyo"* or *"I bought
 a new car"*. It needs:
 
 - a **free Pexels key**: *Settings → B-roll → Get a free key*, then paste it and
-  **Save key**;
+  **Save key**. A free **Pixabay key**, in the field below it, works too, on
+  its own or as a fallback: Pexels is searched first, and Pixabay when there
+  is no Pexels key or Pexels finds nothing long enough;
 - your AI provider, which reads each clip's lines and picks at most two
   moments, never in the first three seconds or the last two.
 
@@ -160,9 +239,104 @@ the very corner. It is small (16% of the frame's shorter side) and slightly
 see-through. Untick **Put my logo in the corner** under Render to leave it off
 a run.
 
+Each **channel profile** (*Settings → Channel profile*) has its own logo and
+corner, or none, and its own switches under Render. Switch profile and the
+logo switches with it.
+
 ---
 
-## 4. Setting it all in words
+## 4. Music, sound effects and reactions
+
+Since v1.33.0 two more switches sit under Render, both off by default.
+
+**Music from my music folder.** ClipMint ships no music: nothing it could ship
+would be safe from a copyright claim on every platform. Press **Open the music
+folder** and drop in MP3, WAV, M4A, OGG or FLAC tracks you have the rights to;
+the count beside the button updates when you come back to the app. Each clip
+gets one track, chosen by where the clip starts, so neighbouring clips mostly
+get different ones and a clip keeps its track when it renders again. Every
+track is brought to the same loudness first, then set **Low**, **Medium** or
+**High** under the voice, and pushed down further while anyone talks. It
+fades in and out with the clip. Music on and the folder empty? The run log
+says so and the clip goes out without.
+
+**Voices louder than the game** (since v1.40.0, off by default): **A little** or **A lot**.
+For clips where the people talking are drowned out by the game. There is only
+one mixed track to work with, so it does what an editor does without separate
+tracks: it pulls down the stereo sides, where game sound is spread and a mic
+isn't, lifts the band a voice is understood in, and turns the clip up while
+someone is talking, easing in and out so it never jumps. A clip recorded in
+mono only gets the last two. Say it in the prompt too: *"make my voice
+louder"*, *"way louder voices"*, *"hear me over the game"*.
+
+<img src="../assets/screenshots/20-voice-and-action.png" alt="The bottom of the Edit box under Render: Zoom in on the action ticked, Voices louder than the game set to A little, and the Captions only box below it" width="880">
+
+**Sound effects.** Made by the app itself, nothing to download:
+
+| Sound | Plays |
+|---|---|
+| whoosh | just before each punch-in, so the zoom lands on it |
+| pop | on each emoji |
+| boom | on the clip's loudest moment |
+
+**Your own sounds** go in the sounds folder (**Open the sounds folder**). A
+file plays when its name is said, just after the word: `bruh.mp3` on "bruh",
+`no way.wav` on "no way", `lets go.mp3` on "let's go". A file named `whoosh`,
+`pop` or `boom` replaces that sound. Your own sounds come first, at most eight
+effects a clip, never closer than 1.2 seconds apart, and a sound longer than
+four seconds is cut off.
+
+**Reactions from your library** (since v1.34.0, off by default). Press **Open
+the reactions folder**: it holds one subfolder per mood, and the subfolder's
+name is the mood. `funny`, `scared`, `hype`, `fail` and `shock` are made for
+you, and any other name works too (`rage/` listens for "rage" and "raging").
+Put meme images (PNG, JPG, WebP or GIF) and sounds in them.
+
+Each clip then gets **at most one** file, on its loudest moment. The mood is
+picked from the clip's own words: its title, why it ranked and what is said in
+it. A clip whose words fit no mood gets nothing, rather than a meme on the
+wrong moment. Images pop up for under two seconds, over the gameplay on a
+webcam-over-gameplay clip and small in the top-left corner on a face clip,
+never over the face. A sound plays under the clip, and any effect too close to
+it gives way.
+
+Press **React** in the player (or **E**) to see what a clip got, preview any
+file in the library and **Put it in**, or choose **None** and **Take it off**.
+The clip renders again with everything else kept, and what you chose stays
+through later renders.
+
+All three folders belong to the channel profile, like the logo. Music alone
+does not encode the picture again, so it adds about a second a clip.
+
+---
+
+## 5. Copying the look of a video you like
+
+At the top of the Edit box, paste a link to a Short, a Reel or a TikTok you
+like (or **choose a file**) and press **Copy its look**. It takes a minute or
+two: the video downloads, then:
+
+- **measured:** its length, how often the picture cuts and how fast it talks.
+  A cut every three seconds or quicker turns punch-ins on; fast talk with
+  little silence turns pause cuts on.
+- **looked at:** five frames go to your AI provider, if it can see images
+  (Gemini, OpenAI, Claude, OpenRouter, Groq's vision model or an Ollama model
+  that sees). It reads the caption style, font, colours, place and size,
+  whether there are emoji, and whether a title stays on top.
+
+Everything it finds lands on the same switches you would flip by hand, listed
+under the result, so nothing is hidden and anything can be changed after.
+Switches your prompt's words set are left alone and marked *your words win*.
+**Make my clips about 24s too** adds the example's length to the prompt.
+**Save it** keeps the look by name for this channel profile; it shows as a chip
+under the box, one click to put back, **×** to remove.
+
+Without a provider that can see, the pace and length are still copied, and the
+result says why the captions were not.
+
+---
+
+## 6. Setting it all in words
 
 Everything above can be said in the prompt, and **the words win** over the
 switches. The switch the words decided shows a *set by your words* tag; to
@@ -179,16 +353,25 @@ change it, change the words.
 | `add emoji` / `no emoji` | emoji on or off |
 | `add b-roll` / `no b-roll` | B-roll on or off |
 | `add my logo` / `no logo` | your logo on or off |
+| `title at the top`, `title card` / `no title on screen` | the clip's title across the top, all the way through, or not |
+| `no hook line`, `remove the hook text` | no hook line over the first seconds; captions stay |
+| `no black box`, `no caption box` | an outline instead of the dark box behind the text |
+| `big captions`, `small subtitles`, `huge captions` | caption size |
+| `add background music`, `quiet music`, `loud music` / `no music` | music from your folder, and how loud |
+| `sound effects`, `meme sounds`, `sfx` / `no sound effects` | sound effects on or off |
+| `louder voice`, `hear me over the game` / `way louder voices` / `no voice boost` | voices lifted over the game a little, a lot, or not |
+| `follow the action`, `zoom in on the fights` / `no action zooms` | zooms toward the on-screen action (gameplay alone) |
+| `reaction memes`, `memes from my library` / `no reactions` | a reaction from your library on each clip's big moment |
 
 These combine with everything else the prompt understands: *"30 second clips,
 follow my face, comic captions, keep the pauses"*.
 
-The switches under Render are remembered on this PC, so your usual caption
-style is already picked next time.
+The switches under Render are remembered on this PC, per channel profile, so
+your usual caption style is already picked next time.
 
 ---
 
-## 5. Fixing a misheard word
+## 7. Fixing a misheard word, the title, or the webcam
 
 Whisper gets names wrong. Open the clip, press **Captions** in the player's
 rail (or **C**), and the box holds the captions as one line of text. Type it as
@@ -211,14 +394,36 @@ hand is different: a trim keeps both.
 The Captions button only appears on clips made with captions on, in v1.19.0 or
 later.
 
+**The words across the top.** Press **Text** (or **W**). Choose **Hook line**
+(over the first seconds), **Title, whole clip**, or **None**, rewrite the words
+if you like, and press **Burn in again**. Captions, frame and trim are kept.
+
+**Your own text** (since v1.40.0). In the same panel, **Add text** puts a box of your own on
+the clip: your Twitch name along the bottom, a meme line, a note. Each box has
+its own place (top to bottom, left to right), size, font, colour, and the
+seconds it is up. **Now** fills in the second the player is on; leave
+*Until* empty to keep it up to the end. Up to eight boxes a clip. Tick **Put
+this text on every clip in this run** and the run's other clips are made
+again in the background with the same boxes. The boxes are drawn even with
+captions off.
+
+<img src="../assets/screenshots/18-text.png" alt="The clip player with the Text panel open: the hook line, then two boxes of your own, a Twitch name in purple Bebas Neue along the bottom for the whole clip and NO WAY in huge yellow Bangers low down from 6 to 10 seconds, burned into the clip beside it" width="880">
+
+**The webcam.** On a webcam-over-gameplay clip, press **Frame** (or **R**) and
+switch to **Mark the webcam**. Drag a box over your webcam in the source
+picture. The clip renders again with exactly that box as the face panel. Tick
+**Use this webcam for every clip in this run** and the run's other clips are
+made again in the background with it, so a webcam the automatic search keeps
+missing is found once, by you. **Back to automatic** goes back to searching.
+
 ---
 
-## 6. Why a clip ranked where it did
+## 8. Why a clip ranked where it did
 
 Every clip card shows up to six bars under its title, and the model's own sentence
 on why the moment works:
 
-<img src="../assets/screenshots/03-clips.png" alt="Clips in a grid with burned-in captions, each card showing its score, the scorecard's bars and the reason it ranked" width="880">
+<img src="../assets/screenshots/03-clips.png" alt="Six clips from a What Remains of Edith Finch stream, five in view: each with its rank and score, the webcam stacked over the game, comic captions and a logo burned in, the Hook, Moment, Look, Energy and Pace bars, and the reason it ranked" width="880">
 
 | Bar | Measures | From |
 |---|---|---|
@@ -237,7 +442,7 @@ A bar is only drawn when it was actually measured. A video with no usable
 audio has no Energy bar rather than an empty one, and a video with no chat has
 no Chat bar.
 
-<img src="../assets/screenshots/05-boost.png" alt="Boost on the top clip: the scorecard with its reason, four numbered bars, notes and what the edit did" width="880">
+<img src="../assets/screenshots/05-boost.png" alt="Boost on the #2 clip: a Worth a look scorecard, 65 out of 100, with its reason, the five bars with their numbers, a note and what the edit did, then the game it is filed under and the title options, best first" width="880">
 
 Open **Boost** on a clip for the numbers, a grade, a few plain notes (*"A quiet
 beat before the payoff"*, *"Slow first seconds cost it points"*), and a line
@@ -263,7 +468,7 @@ next time the library loads, from the numbers they already carried.
 
 ---
 
-## 7. What it costs, and when it doesn't run
+## 9. What it costs, and when it doesn't run
 
 Each clip is listened to again, for seconds rather than hours, and encoded
 once more. On a CPU that adds roughly the render time again; on an NVIDIA GPU,

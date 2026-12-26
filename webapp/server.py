@@ -18,18 +18,19 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from shorts_generator import captions as caption_styles
 from shorts_generator import framing
+from shorts_generator.version import FORK_REPO, SITE_URL
 from shorts_generator.layout_spec import (
     ASPECT_PRESETS, EDIT_FIELDS, LayoutSpec, parse_layout_prompt,
 )
 from . import notify, updater, youtube_stats
-from .jobs import STORE, clip_length, job_kind, regenerate_seo, rename_to_title
+from .jobs import STORE, caption_language, clip_length, job_kind, regenerate_seo, rename_to_title
 
 STATIC_DIR = Path(__file__).parent / "static"
 UPLOAD_DIR = Path("webapp_uploads")
@@ -68,6 +69,40 @@ async def _check_playbook() -> None:
     playbook.refresh_in_background()
 
 
+@app.on_event("startup")
+async def _watch_post_plan() -> None:
+    """Raise the TikTok and Instagram reminders when they come due."""
+    from webapp import post_plan
+    post_plan.start()
+
+
+@app.on_event("startup")
+async def _count_launch() -> None:
+    """One anonymous launch count, only if the person said yes. See shorts_generator/ping.py."""
+    from shorts_generator import ping
+    ping.send_launch()
+
+
+class PingChoice(BaseModel):
+    allow: bool
+
+
+@app.get("/api/ping")
+async def ping_state() -> dict:
+    from shorts_generator import ping
+    answer = ping.consent()
+    return {"live": ping.live(), "asked": answer is not None, "allowed": bool(answer)}
+
+
+@app.post("/api/ping")
+async def ping_choose(req: PingChoice) -> dict:
+    from shorts_generator import ping
+    ping.set_consent(req.allow)
+    if req.allow:
+        ping.send_launch()
+    return {"allowed": bool(req.allow)}
+
+
 # --- request models -------------------------------------------------------
 
 class ResolveRequest(BaseModel):
@@ -85,13 +120,30 @@ class EditChoice(BaseModel):
     caption_color: Optional[str] = None
     caption_text_color: Optional[str] = None
     caption_position: Optional[str] = None
+    caption_size: Optional[str] = None
+    caption_box: Optional[bool] = None
     cut_pauses: Optional[bool] = None
     punch_ins: Optional[bool] = None
     emoji: Optional[bool] = None
     broll: Optional[bool] = None
+    title_on_screen: Optional[bool] = None
+    hook_line: Optional[bool] = None
+    music: Optional[bool] = None
+    music_level: Optional[str] = None
+    voice_boost: Optional[str] = None
+    action_zooms: Optional[bool] = None
+    sfx: Optional[bool] = None
+    reactions: Optional[bool] = None
 
 
-class LayoutPreviewRequest(EditChoice):
+class CountChoice(BaseModel):
+    # The clip-count control: a number, or "Auto" to let it follow the
+    # video's length. Both None means a client that predates the control.
+    num_clips: Optional[int] = None
+    auto_clips: Optional[bool] = None
+
+
+class LayoutPreviewRequest(EditChoice, CountChoice):
     prompt: str = ""
     use_llm: bool = True
     # An explicit pick from the UI toggle. None means "whatever the words say",
@@ -100,10 +152,9 @@ class LayoutPreviewRequest(EditChoice):
     content_kind: Optional[str] = None
 
 
-class JobRequest(EditChoice):
+class JobRequest(EditChoice, CountChoice):
     source: str
     prompt: str = ""
-    num_clips: Optional[int] = None
     download_format: str = "best"
     # English rather than None. Left to auto-detect, whisper drifts on game
     # audio and music beds and starts emitting fluent nonsense in whatever
@@ -118,6 +169,9 @@ class JobRequest(EditChoice):
     # The "Kind of video" picker. None or "auto" leaves it to the prompt's own
     # words, and then to the ranker.
     content_kind: Optional[str] = None
+    # "Captions only": the whole video, captioned, nothing cut and nothing
+    # ranked. The clip count and length do not apply to it.
+    captions_only: bool = False
 
 
 # --- routes ---------------------------------------------------------------
@@ -172,6 +226,9 @@ class SettingsRequest(BaseModel):
     provider: str = "gemini"
     api_key: str = ""
     model: Optional[str] = None
+    # The address of a custom provider (DeepSeek, a self-hosted server). Only
+    # read for provider "custom".
+    base_url: Optional[str] = None
     # Store the key but keep the current provider — this is how an OpenAI key
     # gets saved as the thing that takes over when Gemini's day runs out,
     # rather than as a switch away from Gemini.
@@ -179,6 +236,8 @@ class SettingsRequest(BaseModel):
     # A self-imposed daily request cap, so a provider that bills instead of
     # cutting you off still has a line to draw a meter against. "" clears it.
     daily_limit: Optional[str] = None
+    # Ollama only: where its server is, if not this computer's default port.
+    host: Optional[str] = None
 
 
 def _gemini_model_options() -> list:
@@ -213,10 +272,87 @@ GROQ_MODEL_OPTIONS = [
     {"value": "openai/gpt-oss-20b", "note": "20B — fastest, weakest ranking"},
 ]
 
+# OpenRouter's free line-up changes month to month, so the first entry is its
+# own router across whichever free models are up today. Any model ID from
+# openrouter.ai/models can be typed in instead, paid ones included.
+OPENROUTER_MODEL_OPTIONS = [
+    {"value": "openrouter/free", "note": "picks a free model for you, the default"},
+    {"value": "google/gemma-4-31b-it:free", "note": "Google's open model, can see images"},
+    {"value": "nvidia/nemotron-3-ultra-550b-a55b:free", "note": "the biggest free model, text only"},
+    {"value": "openrouter/auto", "note": "paid, the best model for each request"},
+]
 
-def _philibert_model_options() -> list:
-    from shorts_generator.local.llm import list_philibert_models
-    return list_philibert_models()
+# Claude has no free tier, so the note beside each is what it costs: dollars
+# per million tokens in, then out. A long video is a few hundred thousand in.
+ANTHROPIC_MODEL_OPTIONS = [
+    {"value": "claude-opus-5-5", "note": "best judgement, the default ($4 in, $20 out)"},
+    {"value": "claude-sonnet-5-5", "note": "faster, half the price ($2 in, $10 out)"},
+    {"value": "claude-haiku-5-5", "note": "fastest and cheapest ($0.10 in, $0.50 out)"},
+    {"value": "claude-fable-5-2", "note": "most capable, most expensive ($8 in, $40 out)"},
+]
+
+# What to suggest pulling when Ollama is running but empty, and which pulled
+# model to start on: the first of these that is there, else the biggest.
+# Sized for the 8 GB GPUs most people asking for this have.
+OLLAMA_SUGGESTED = ["qwen3:8b", "qwen2.5vl:7b", "gemma3:12b", "llama3.1:8b"]
+
+
+def _ollama_model_options() -> Optional[list]:
+    """Pulled models, with size and whether each can see. None if Ollama is down."""
+    from shorts_generator.local.llm import OllamaError, list_ollama_models
+    try:
+        models = list_ollama_models()
+    except OllamaError:
+        return None
+    out = []
+    for m in models:
+        bits = [m["params"] or f"{m['size'] / 1e9:.1f} GB"]
+        bits.append("can see frames" if m["vision"] else "text only")
+        out.append({"value": m["value"], "note": ", ".join(bits)})
+    return out
+
+
+def _check_custom(base_url: str, key: str, model: str) -> None:
+    """One tiny request to the address, key and model given. Raises if any is wrong.
+
+    Run before anything is saved, so a typo in the address or the model name is
+    caught here rather than in the middle of a run. The key is never echoed back.
+    """
+    from openai import OpenAI  # type: ignore
+    client = OpenAI(api_key=key, base_url=base_url, timeout=30)
+    client.chat.completions.create(
+        model=model, max_tokens=16,
+        messages=[{"role": "user", "content": "Reply with the word OK."}],
+    )
+
+
+def _custom_error(e: Exception, key: str) -> str:
+    text = str(e).strip().splitlines()[0][:200] if str(e).strip() else e.__class__.__name__
+    return text.replace(key, "••••") if key else text
+
+
+def _check_ollama(model: str) -> str:
+    """Ollama is up and has something to rank with. Returns the model to use.
+
+    Raises HTTPException with what to do next, because "could not connect"
+    on its own does not tell someone who has never used Ollama much.
+    """
+    from shorts_generator.local.llm import OllamaError, list_ollama_models
+    try:
+        models = [m["value"] for m in list_ollama_models()]
+    except OllamaError as e:
+        raise HTTPException(400, str(e))
+    if not models:
+        raise HTTPException(400, "Philibert is running but has no models yet. Install "
+                                 f"{OLLAMA_SUGGESTED[0]} (about 5 GB) from its model list, "
+                                 "then save again.")
+    if model:
+        # "qwen3" and "qwen3:latest" are the same model to Ollama.
+        tagged = model if ":" in model else model + ":latest"
+        if model not in models and tagged not in models:
+            raise HTTPException(400, f"{model} isn't installed. Add it from Philibert's model list.")
+        return model
+    return next((m for m in OLLAMA_SUGGESTED if m in models), models[0])
 
 
 @app.get("/api/settings")
@@ -229,8 +365,12 @@ async def get_settings() -> dict:
     from shorts_generator import usage, user_config
     from shorts_generator.config import current_model, current_provider
 
+    from shorts_generator.config import gemini_keys
+
     provider = current_provider()
-    from_env = bool(os.getenv("GEMINI_API_KEY") or os.getenv("OPENAI_API_KEY"))
+    from_env = bool(os.getenv("GEMINI_API_KEY") or os.getenv("OPENAI_API_KEY")
+                    or os.getenv("GROQ_API_KEY") or os.getenv("OPENROUTER_API_KEY")
+                    or os.getenv("ANTHROPIC_API_KEY"))
     return {
         "has_key": user_config.has_llm_key(),
         "provider": provider,
@@ -243,9 +383,19 @@ async def get_settings() -> dict:
         "keys": {
             "gemini": bool(user_config.get("GEMINI_API_KEY")),
             "groq": bool(user_config.get("GROQ_API_KEY")),
+            "openrouter": bool(user_config.get("OPENROUTER_API_KEY")),
             "openai": bool(user_config.get("OPENAI_API_KEY")),
+            "anthropic": bool(user_config.get("ANTHROPIC_API_KEY")),
+            # Set up when an address, a model and a key are all saved.
+            "custom": bool(user_config.get("CUSTOM_API_KEY")
+                           and user_config.get("CUSTOM_BASE_URL")
+                           and user_config.get("CUSTOM_MODEL")),
+            # No key: a chosen model is what "set up" means for Ollama.
+            "ollama": bool(current_model("ollama")),
             # Not a model: the stock-footage library B-roll is drawn from.
             "pexels": bool(user_config.get("PEXELS_API_KEY")),
+            # B-roll's fallback library, searched when Pexels can't help.
+            "pixabay": bool(user_config.get("PIXABAY_API_KEY")),
         },
         "daily_limits": {
             "gemini": user_config.get("GEMINI_DAILY_LIMIT"),
@@ -261,11 +411,19 @@ async def get_settings() -> dict:
         # so the choice is made with the number in view.
         "gemini_models": _gemini_model_options(),
         "groq_models": GROQ_MODEL_OPTIONS,
-        "philibert_models": _philibert_model_options() if provider == "philibert" else [],
-        "model_pinned": bool(os.getenv("PHILIBERT_MODEL", "").strip())
-        if provider == "philibert" else bool(os.getenv("GEMINI_MODEL", "").strip())
-        if provider == "gemini" else bool(os.getenv("GROQ_MODEL", "").strip())
-        if provider == "groq" else bool(os.getenv("OPENAI_MODEL", "").strip()),
+        "openrouter_models": OPENROUTER_MODEL_OPTIONS,
+        "anthropic_models": ANTHROPIC_MODEL_OPTIONS,
+        # Asked of the server, and only when it is the one in use: probing a
+        # port nobody is listening on would slow every settings load.
+        # None means not answering, [] means answering with nothing pulled.
+        "ollama_models": _ollama_model_options() if provider == "ollama" else [],
+        "ollama_host": user_config.get("OLLAMA_HOST", ""),
+        # The address is not a secret, so the form can show what is saved.
+        "custom_base_url": user_config.get("CUSTOM_BASE_URL", ""),
+        "model_pinned": bool(os.getenv(f"{provider.upper()}_MODEL", "").strip()),
+        # Spare Gemini keys, counted rather than shown: a key is a secret.
+        "gemini_spare_keys": max(0, len(gemini_keys()) - 1),
+        "gemini_spares_pinned": bool(os.getenv("GEMINI_EXTRA_KEYS", "").strip()),
     }
 
 
@@ -281,8 +439,19 @@ async def get_usage() -> dict:
     provider = current_provider()
     snap["provider"] = provider
     snap["model"] = current_model(provider)
-    # Whether a spent Gemini day would actually be survivable.
-    snap["fallback_ready"] = bool(user_config.get("OPENAI_API_KEY"))
+    # Whether a spent Gemini day would actually be survivable, and on what:
+    # the first configured provider in the order the fallback ladder tries.
+    fallback = next((name for ident, name, key in (
+        ("gemini", "Gemini", "GEMINI_API_KEY"),
+        ("groq", "Groq", "GROQ_API_KEY"),
+        ("openrouter", "OpenRouter", "OPENROUTER_API_KEY"),
+        ("openai", "OpenAI", "OPENAI_API_KEY"),
+        ("ollama", "Ollama", "OLLAMA_MODEL"),
+        ("anthropic", "Claude", "ANTHROPIC_API_KEY"),
+        ("custom", "Custom", "CUSTOM_API_KEY"),
+    ) if ident != provider and user_config.get(key)), None)
+    snap["fallback_ready"] = bool(fallback)
+    snap["fallback_to"] = fallback
 
     # A provider that is set up but unused today still has a budget worth
     # showing — the whole point of a meter is to read it *before* spending.
@@ -307,18 +476,85 @@ async def set_settings(req: SettingsRequest) -> dict:
     # the "gemini or else openai" shape silently files Groq's key under
     # OpenAI's name, which is the kind of bug that only shows up as a
     # confusing auth failure much later.
-    prefixes = {"gemini": "GEMINI", "openai": "OPENAI", "groq": "GROQ", "philibert": "PHILIBERT"}
+    prefixes = {"gemini": "GEMINI", "openai": "OPENAI", "groq": "GROQ",
+                "openrouter": "OPENROUTER", "anthropic": "ANTHROPIC", "ollama": "OLLAMA",
+                "custom": "CUSTOM"}
     if provider not in prefixes:
-        raise HTTPException(400, "Provider must be 'philibert', 'gemini', 'groq' or 'openai'.")
+        raise HTTPException(400, "Provider must be 'gemini', 'groq', 'openrouter', "
+                                 "'openai', 'anthropic', 'ollama' or 'custom'.")
     prefix = prefixes[provider]
+
+    if provider == "ollama":
+        # No key to store. Saving means: the server answers, and a model is
+        # chosen -- the one asked for, the one already saved, or a sensible
+        # pick from what is pulled.
+        # The address has to be saved for the check to use it, and put back
+        # if the check fails, or a typo would stay behind as the setting.
+        before = str(user_config.load().get("OLLAMA_HOST") or "")
+        if req.host is not None:
+            user_config.save({"OLLAMA_HOST": req.host.strip()})
+        wanted = (req.model or "").strip() or user_config.get("OLLAMA_MODEL", "")
+        try:
+            model = await asyncio.to_thread(_check_ollama, wanted)
+        except HTTPException:
+            if req.host is not None:
+                user_config.save({"OLLAMA_HOST": before})
+            raise
+        values = {"OLLAMA_MODEL": model}
+        if not req.as_fallback:
+            values["LLM_PROVIDER"] = "ollama"
+        path = user_config.save(values)
+        return {"saved": True, "config_path": str(path), "model": model,
+                "has_key": user_config.has_llm_key()}
+
+    if provider == "custom":
+        # Three things are needed, and each can be kept from before: the
+        # address, the model name and the key. All three are checked with one
+        # request before anything is written.
+        from shorts_generator import user_config as uc
+        base = (req.base_url if req.base_url is not None
+                else uc.get("CUSTOM_BASE_URL", "") or "").strip().rstrip("/")
+        if not base.lower().startswith(("https://", "http://")):
+            raise HTTPException(400, "Enter the service's address, starting with https://, "
+                                     "for example https://api.deepseek.com/v1.")
+        model = (req.model if req.model is not None
+                 else uc.get("CUSTOM_MODEL", "") or "").strip()
+        if not model:
+            raise HTTPException(400, "Enter the model name your provider gives you, "
+                                     "for example deepseek-chat.")
+        key = (req.api_key or "").strip() or uc.get("CUSTOM_API_KEY", "")
+        if not key:
+            raise HTTPException(400, "Paste an API key first.")
+        try:
+            await asyncio.to_thread(_check_custom, base, key, model)
+        except Exception as e:
+            raise HTTPException(400, "That did not work: "
+                                     f"{_custom_error(e, key)}. Check the address, the key "
+                                     "and the model name, then save again.")
+        values = {"CUSTOM_BASE_URL": base, "CUSTOM_MODEL": model, "CUSTOM_API_KEY": key}
+        if not req.as_fallback:
+            values["LLM_PROVIDER"] = "custom"
+        path = uc.save(values)
+        return {"saved": True, "config_path": str(path), "model": model,
+                "has_key": uc.has_llm_key()}
 
     key = (req.api_key or "").strip()
     key_name = f"{prefix}_API_KEY"
     # Switching to a provider whose key is already stored must not demand the
     # key again — retyping a secret you already saved is not a security step,
     # it is just a reason to keep the wrong provider selected.
-    if provider != "philibert" and not key and not user_config.get(key_name):
+    if not key and not user_config.get(key_name):
         raise HTTPException(400, "Paste an API key first.")
+    # A key saved under the wrong provider is accepted without complaint and
+    # only fails mid-run, as a 401 naming a provider the person may never have
+    # chosen. Two people hit exactly that with a Gemini key filed as OpenAI's.
+    from shorts_generator.config import PROVIDER_LABELS, misplaced_key
+    owner = misplaced_key(provider, key) if key else None
+    if owner:
+        raise HTTPException(400, f"That key is from {PROVIDER_LABELS[owner]}, not "
+                                 f"{PROVIDER_LABELS[provider]}. Choose "
+                                 f"{PROVIDER_LABELS[owner]} as the provider, then "
+                                 f"paste it again.")
 
     values = {} if req.as_fallback else {"LLM_PROVIDER": provider}
     if key:
@@ -340,9 +576,121 @@ async def set_settings(req: SettingsRequest) -> dict:
             raise HTTPException(400, "The daily cap must be a whole number of requests.")
         values[f"{prefix}_DAILY_LIMIT"] = cap
 
+    new_gemini_key = (provider == "gemini" and key
+                      and key != user_config.get("GEMINI_API_KEY"))
     path = user_config.save(values)
+    if new_gemini_key:
+        # "Spent for today" was said of the old key, not this one.
+        from shorts_generator import usage
+        usage.forget("gemini")
     return {"saved": True, "config_path": str(path),
             "has_key": user_config.has_llm_key()}
+
+
+class GeminiSparesRequest(BaseModel):
+    # One key per line (or comma-separated). Empty removes them all.
+    keys: str = ""
+
+
+@app.post("/api/settings/gemini-spares")
+async def set_gemini_spares(req: GeminiSparesRequest) -> dict:
+    """Spare Gemini keys, tried in order when the main key's day runs out.
+
+    Replaces the whole list rather than adding to it: the keys are never sent
+    back to the page, so there is no list there to edit one entry of.
+    """
+    from shorts_generator import user_config
+    from shorts_generator.config import gemini_keys, misplaced_key
+
+    keys = [k for k in re.split(r"[\s,;]+", req.keys or "") if k]
+    # Dots too: Google's newer keys start "AQ.".
+    bad = [k for k in keys if not re.fullmatch(r"[A-Za-z0-9_.\-]{20,120}", k)
+           or misplaced_key("gemini", k)]
+    if bad:
+        raise HTTPException(400, "That doesn't look like a list of Gemini keys. Paste one "
+                                 "key per line, each from aistudio.google.com/apikey.")
+    if keys and not user_config.get("GEMINI_API_KEY"):
+        raise HTTPException(400, "Save a main Gemini key first. These are spares for it.")
+    user_config.save({"GEMINI_EXTRA_KEYS": "\n".join(dict.fromkeys(keys))})
+    return {"saved": True, "spares": max(0, len(gemini_keys()) - 1)}
+
+
+class AnyKeyRequest(BaseModel):
+    key: str = ""
+
+
+@app.post("/api/settings/any-key")
+async def add_any_key(req: AnyKeyRequest) -> dict:
+    """Take a key from any provider and file it where it helps.
+
+    A tester whose free quota ran out spent ages working out where a second
+    key goes. Keys say whose they are by how they start, so the person only
+    pastes and the app decides:
+
+      Gemini, first key       the main key (a fallback, when another
+                              provider is the chosen one)
+      Gemini, another one     a spare, tried when the others' day is spent
+      another provider's      that provider's key, a fallback once the
+                              chosen one runs out (or the provider, when no
+                              model key is saved at all)
+      "sk-..." or unknown,    the custom provider's new key, while that is the
+                              chosen one: DeepSeek's keys start like OpenAI's
+    """
+    from shorts_generator import user_config
+    from shorts_generator.config import (PROVIDER_LABELS, current_provider,
+                                         gemini_keys, key_owner)
+
+    key = (req.key or "").strip()
+    if not key:
+        raise HTTPException(400, "Paste a key first.")
+    if not re.fullmatch(r"[A-Za-z0-9_.\-]{20,200}", key):
+        raise HTTPException(400, "That doesn't look like an API key. Copy it again, "
+                                 "without spaces or quotes.")
+    owner = key_owner(key)
+    # OpenAI's own keys now say so (sk-proj-, sk-svcacct-). A plain "sk-" one
+    # pasted while a custom provider is chosen is that provider's.
+    if (current_provider() == "custom" and user_config.get("CUSTOM_BASE_URL")
+            and (owner is None or (owner == "openai" and not key.startswith(
+                ("sk-proj-", "sk-svcacct-", "sk-admin-"))))):
+        owner = "custom"
+    if owner is None:
+        raise HTTPException(400, "Can't tell which service that key is from. Open "
+                                 "Settings, choose the provider, and paste it there.")
+    label = PROVIDER_LABELS[owner]
+    had_any = user_config.has_llm_key()
+
+    if owner == "gemini":
+        keys = gemini_keys()
+        if key in keys:
+            return {"provider": owner, "label": label, "role": "already",
+                    "spares": max(0, len(keys) - 1)}
+        if not keys:
+            values = {"GEMINI_API_KEY": key}
+            if not had_any:
+                values["LLM_PROVIDER"] = "gemini"
+            user_config.save(values)
+            from shorts_generator import usage
+            usage.forget("gemini")
+            # With another provider chosen, it takes over when that one fails.
+            role = "fallback" if had_any else "main"
+        else:
+            extra = [k for k in re.split(r"[\s,;]+", user_config.get("GEMINI_EXTRA_KEYS", "") or "") if k]
+            user_config.save({"GEMINI_EXTRA_KEYS": "\n".join(dict.fromkeys(extra + [key]))})
+            role = "spare"
+        return {"provider": owner, "label": label, "role": role,
+                "spares": max(0, len(gemini_keys()) - 1)}
+
+    name = f"{owner.upper()}_API_KEY"
+    old = user_config.get(name, "")
+    if old == key:
+        return {"provider": owner, "label": label, "role": "already", "spares": 0}
+    values = {name: key}
+    if not had_any:
+        values["LLM_PROVIDER"] = owner
+    user_config.save(values)
+    return {"provider": owner, "label": label,
+            "role": "replaced" if old else ("main" if not had_any else "fallback"),
+            "spares": 0}
 
 
 @app.get("/api/fonts/{name}")
@@ -363,6 +711,26 @@ async def caption_font(name: str) -> FileResponse:
                         headers={"Cache-Control": "max-age=86400"})
 
 
+class PixabayRequest(BaseModel):
+    # Empty removes the stored key.
+    api_key: str = ""
+
+
+@app.post("/api/settings/pixabay")
+async def set_pixabay(req: PixabayRequest) -> dict:
+    """Store the key for B-roll's fallback library, apart from Pexels and the
+    model keys. Whether one is on file comes back with the other keys."""
+    from shorts_generator import user_config
+
+    key = (req.api_key or "").strip()
+    if key and not re.fullmatch(r"[A-Za-z0-9-]{20,100}", key):
+        raise HTTPException(400, "That doesn't look like a Pixabay API key. It is a "
+                                 "string of numbers, a dash, then letters and numbers, "
+                                 "from pixabay.com/api/docs.")
+    user_config.save({"PIXABAY_API_KEY": key})
+    return {"saved": True, "pixabay": bool(key)}
+
+
 class PexelsRequest(BaseModel):
     # Empty removes the stored key.
     api_key: str = ""
@@ -380,6 +748,91 @@ async def set_pexels(req: PexelsRequest) -> dict:
                                  "string of letters and numbers from pexels.com/api.")
     user_config.save({"PEXELS_API_KEY": key})
     return {"saved": True, "pexels": bool(key)}
+
+
+# --- channel profiles -----------------------------------------------------
+
+class ProfileRequest(BaseModel):
+    name: str = ""
+
+
+def _profiles_state() -> dict:
+    from shorts_generator import profiles
+    return {"profiles": profiles.all_profiles(), "active": profiles.active_id()}
+
+
+def _switch_guard() -> None:
+    """A switch changes the sign-in and the logo underneath whatever is using
+    them, so it waits until nothing is."""
+    from . import youtube_upload
+    if any(j["status"] in ("queued", "running") for j in STORE.list()):
+        raise HTTPException(409, "A run is going. Switch profile when it has finished, "
+                                 "so its clips all get the same logo.")
+    if youtube_upload.busy():
+        raise HTTPException(409, "Clips are still uploading to this profile's channel. "
+                                 "Switch when they have gone.")
+
+
+@app.get("/api/profiles")
+async def list_profiles() -> dict:
+    return _profiles_state()
+
+
+@app.post("/api/profiles")
+async def create_profile(req: ProfileRequest) -> dict:
+    """A new profile, switched to straight away: it is made to be set up."""
+    from shorts_generator import profiles
+    _switch_guard()
+    try:
+        p = profiles.create(req.name)
+        profiles.switch(p["id"])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    youtube_stats.reset()
+    return _profiles_state()
+
+
+@app.post("/api/profiles/{pid}/switch")
+async def switch_profile(pid: str) -> dict:
+    from shorts_generator import profiles
+    _switch_guard()
+    try:
+        profiles.switch(pid)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    youtube_stats.reset()
+    return _profiles_state()
+
+
+@app.put("/api/profiles/{pid}")
+async def rename_profile(pid: str, req: ProfileRequest) -> dict:
+    from shorts_generator import profiles
+    try:
+        profiles.rename(pid, req.name)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return _profiles_state()
+
+
+@app.delete("/api/profiles/{pid}")
+async def delete_profile(pid: str) -> dict:
+    """Remove a profile: its YouTube sign-in is withdrawn at Google first, and
+    its records go with it, exactly as disconnecting would."""
+    from shorts_generator import profiles
+    if pid == profiles.MAIN:
+        raise HTTPException(400, "Main is the profile everything else falls back to, so it stays.")
+    if not any(p["id"] == pid for p in profiles.all_profiles()):
+        raise HTTPException(404, "No such profile.")
+    _switch_guard()
+    was = profiles.active_id()
+    profiles.switch(pid)
+    try:
+        await youtube_disconnect()
+    finally:
+        profiles.switch(was if was != pid else profiles.MAIN)
+    profiles.remove(pid)
+    youtube_stats.reset()
+    return _profiles_state()
 
 
 # --- the channel's logo ---------------------------------------------------
@@ -418,6 +871,195 @@ async def delete_brand_logo() -> dict:
     from shorts_generator import brand
     await asyncio.to_thread(brand.remove_logo)
     return {"logo": False, "corner": brand.corner()}
+
+
+# --- copying the look of an example (shorts_generator/style_match.py) ----------
+
+class StyleRequest(BaseModel):
+    # A link to the example, or the path /api/upload returned for its file.
+    source: str
+
+
+@app.post("/api/style/match")
+async def match_style(req: StyleRequest) -> dict:
+    """Watch an example video and answer with the edit settings that copy it.
+
+    A local path is only accepted from the upload folder, where /api/upload
+    puts a chosen file: this reads the file and shows frames of it to a
+    model, so it must not be pointed at anything else on the machine.
+    """
+    from shorts_generator import style_match
+
+    source = (req.source or "").strip()
+    if not source:
+        raise HTTPException(400, "Paste a link to a video, or choose its file.")
+    if re.match(r"https?://", source, re.I):
+        pass
+    else:
+        try:
+            Path(source).resolve().relative_to(UPLOAD_DIR.resolve())
+        except ValueError:
+            raise HTTPException(400, "Paste a link to a video, or choose its file.")
+        if not Path(source).is_file():
+            raise HTTPException(404, "That file is gone. Choose it again.")
+
+    def work() -> dict:
+        path = style_match.fetch(source, str(UPLOAD_DIR / "examples"))
+        return style_match.match(path)
+
+    try:
+        return await asyncio.to_thread(work)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:  # noqa: BLE001 - a download or a decode, said plainly
+        first = (str(e).strip().splitlines() or [e.__class__.__name__])[-1][:200]
+        raise HTTPException(502, f"Could not watch that video: {first}")
+
+
+# --- posting to TikTok and Instagram (webapp/post_plan.py) --------------------
+
+class PostKitRequest(BaseModel):
+    file: str
+    platform: str
+
+
+@app.post("/api/jobs/{job_id}/post-kit")
+async def post_kit(job_id: str, req: PostKitRequest) -> dict:
+    """Show the clip's file and open the platform's upload page.
+
+    The caption is copied by the page itself, which owns the clipboard. The
+    page to open is looked up by platform name, never received.
+    """
+    from webapp import opener
+    from webapp import post_plan
+
+    platform = post_plan.PLATFORMS.get(req.platform)
+    if platform is None:
+        raise HTTPException(400, "Pick TikTok or Instagram.")
+    job = _job_or_404(job_id)
+    safe = os.path.basename(req.file or "")
+    if STORE.clip(job, safe) is None:
+        raise HTTPException(404, "No such clip")
+    target = _clip_path(job, safe)
+    if not target.exists():
+        raise HTTPException(404, "That clip's file is missing — it may have been moved.")
+    try:
+        await asyncio.to_thread(_open_in_file_manager, target)
+    except Exception as e:  # noqa: BLE001 - the upload page still helps
+        print(f"[post] could not show {safe}: {e}", flush=True)
+    await asyncio.to_thread(opener.open_url, platform["upload"])
+    return {"opened": platform["upload"], "file": str(target)}
+
+
+class PlanRequest(BaseModel):
+    file: str
+    platform: str
+    # An ISO time with its zone.
+    at: str
+
+
+@app.get("/api/post-plan")
+async def get_post_plan(job: Optional[str] = None, file: Optional[str] = None) -> dict:
+    from webapp import post_plan
+    return {"items": await asyncio.to_thread(post_plan.listing, job, file)}
+
+
+@app.post("/api/jobs/{job_id}/post-plan")
+async def add_post_plan(job_id: str, req: PlanRequest) -> dict:
+    from webapp import post_plan
+    job = _job_or_404(job_id)
+    safe = os.path.basename(req.file or "")
+    clip = STORE.clip(job, safe)
+    if clip is None:
+        raise HTTPException(404, "No such clip")
+    title = ((clip.get("seo") or {}).get("title") or clip.get("title") or safe)
+    try:
+        item = await asyncio.to_thread(post_plan.add, job_id, safe, title, req.platform, req.at)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"item": item, "items": await asyncio.to_thread(post_plan.listing, job_id, safe)}
+
+
+@app.delete("/api/post-plan/{item_id}")
+async def remove_post_plan(item_id: str) -> dict:
+    from webapp import post_plan
+    if not await asyncio.to_thread(post_plan.remove, item_id):
+        raise HTTPException(404, "That reminder is already gone.")
+    return {"removed": item_id}
+
+
+# --- music and sound effects (shorts_generator/sound.py) -----------------------
+
+def _sound_state() -> dict:
+    from shorts_generator import sound
+    return {"music": [p.name for p in sound.tracks()],
+            "sounds": sorted(k for k in sound.sounds() if k not in sound.BUILTIN),
+            "replaced": sorted(k for k in sound.sounds() if k in sound.BUILTIN),
+            "music_folder": str(sound.music_folder()),
+            "sounds_folder": str(sound.sounds_folder())}
+
+
+@app.get("/api/sound")
+async def get_sound() -> dict:
+    """What is in the channel's music and sounds folders."""
+    return await asyncio.to_thread(_sound_state)
+
+
+def _reaction_state() -> dict:
+    from shorts_generator import reactions
+    lib = reactions.library()
+    return {"tags": [{"tag": t, "files": [{"name": f, "kind": reactions.kind_of(f)} for f in fs]}
+                     for t, fs in lib.items()],
+            "count": sum(len(fs) for fs in lib.values()),
+            "folder": str(reactions.folder())}
+
+
+@app.get("/api/reactions")
+async def get_reactions() -> dict:
+    """The channel's reaction library: each mood folder and what is in it."""
+    return await asyncio.to_thread(_reaction_state)
+
+
+@app.post("/api/reactions/open")
+async def open_reactions_folder() -> dict:
+    """Open the reaction library, so files can be dropped into its folders."""
+    from shorts_generator import reactions
+    try:
+        await asyncio.to_thread(_open_in_file_manager, reactions.folder())
+    except Exception as e:
+        raise HTTPException(500, f"Could not open the folder: {e}")
+    return await asyncio.to_thread(_reaction_state)
+
+
+@app.get("/api/reactions/file")
+async def reaction_file(name: str):
+    """One file from the library, for the player's preview of it."""
+    from shorts_generator import reactions
+    path = await asyncio.to_thread(reactions.resolve, name)
+    if path is None:
+        raise HTTPException(404, "That file isn't in the reactions folder.")
+    return FileResponse(str(path))
+
+
+class SoundFolderRequest(BaseModel):
+    which: str = "music"
+
+
+@app.post("/api/sound/open")
+async def open_sound_folder(req: SoundFolderRequest) -> dict:
+    """Open the music or sounds folder, so files can be dropped into it.
+
+    Only these two folders: the name picks one, no path is received.
+    """
+    from shorts_generator import sound
+    if req.which not in ("music", "sounds"):
+        raise HTTPException(400, "Unknown folder.")
+    folder = sound.music_folder() if req.which == "music" else sound.sounds_folder()
+    try:
+        await asyncio.to_thread(_open_in_file_manager, folder)
+    except Exception as e:
+        raise HTTPException(500, f"Could not open the folder: {e}")
+    return await asyncio.to_thread(_sound_state)
 
 
 class BrandCornerRequest(BaseModel):
@@ -463,6 +1105,72 @@ async def set_processor(req: ProcessorRequest) -> dict:
         raise HTTPException(400, "Processor must be auto, gpu or cpu.")
     user_config.save({"PROCESSOR": mode})
     return await get_processor()
+
+
+class PowerOffRequest(BaseModel):
+    on: bool = False
+
+
+@app.get("/api/power-off")
+async def get_power_off() -> dict:
+    """Whether the PC shuts down after the queued runs, and whether it is about to."""
+    from . import power
+    return {"when_done": STORE.power_off_when_done, "pending": power.pending(),
+            "grace": power.GRACE_SECONDS}
+
+
+@app.post("/api/power-off")
+async def set_power_off(req: PowerOffRequest) -> dict:
+    """Tick or untick "shut down when done". Not saved: it lasts this session."""
+    STORE.power_off_when_done = bool(req.on)
+    return await get_power_off()
+
+
+@app.post("/api/power-off/cancel")
+async def cancel_power_off() -> dict:
+    """Keep it on: take back a shutdown that is counting down."""
+    from . import power
+    await asyncio.to_thread(power.cancel)
+    STORE.power_off_when_done = False
+    return await get_power_off()
+
+
+class ChunkingRequest(BaseModel):
+    minutes: int
+    overlap: int
+
+
+@app.get("/api/chunking")
+async def get_chunking() -> dict:
+    """How much of a long video the model reads per request."""
+    from shorts_generator import config
+    return {
+        "minutes": config.chunk_seconds() // 60,
+        "overlap": config.chunk_overlap_seconds(),
+        "default_minutes": config.CHUNK_MINUTES_DEFAULT,
+        "default_overlap": config.CHUNK_OVERLAP_DEFAULT,
+        "minutes_range": config.CHUNK_MINUTES_RANGE,
+        "overlap_range": config.CHUNK_OVERLAP_RANGE,
+        "pinned": bool(os.getenv("CHUNK_MINUTES", "").strip()
+                       or os.getenv("CHUNK_OVERLAP_SECONDS", "").strip()),
+    }
+
+
+@app.post("/api/chunking")
+async def set_chunking(req: ChunkingRequest) -> dict:
+    """Smaller chunks suit small local models and free-tier request limits."""
+    from shorts_generator import config, user_config
+    lo, hi = config.CHUNK_MINUTES_RANGE
+    olo, ohi = config.CHUNK_OVERLAP_RANGE
+    if not lo <= req.minutes <= hi:
+        raise HTTPException(400, f"Chunk length must be {lo}-{hi} minutes.")
+    if not olo <= req.overlap <= ohi:
+        raise HTTPException(400, f"Overlap must be {olo}-{ohi} seconds.")
+    if req.overlap > req.minutes * 20:
+        raise HTTPException(400, "Overlap can be at most a third of the chunk length.")
+    user_config.save({"CHUNK_MINUTES": str(req.minutes),
+                      "CHUNK_OVERLAP_SECONDS": str(req.overlap)})
+    return await get_chunking()
 
 
 class YoutubeAccessRequest(BaseModel):
@@ -742,8 +1450,8 @@ def _open_in_file_manager(target: Path) -> None:
     else:
         # No portable "select this file" on Linux; the containing folder is
         # the next best thing.
-        subprocess.run(["xdg-open", str(target if not is_file else target.parent)],
-                       check=True)
+        from webapp import opener
+        opener.open_folder(target if not is_file else target.parent)
 
 
 class AttentionRequest(BaseModel):
@@ -835,20 +1543,35 @@ async def reveal_clip(job_id: str, req: ShowRequest) -> dict:
 EXTERNAL_LINKS = {
     "upload": "https://www.youtube.com/upload",
     "author-youtube": "https://www.youtube.com/@ParthBhadana799",
+    # The follow strip's button: the same channel with YouTube's subscribe
+    # prompt already open, one click from done.
+    "author-subscribe": "https://www.youtube.com/@ParthBhadana799?sub_confirmation=1",
     "author-github": "https://github.com/kleZ799",
     "author-linkedin": "https://www.linkedin.com/in/parth-bhadana-530014202/",
     "author-discord": "https://discord.gg/jnMrGbBz3m",
     "repo": "https://github.com/kleZ799/clipmint",
     "donate": "https://buymeacoffee.com/parthbhadana",
-    "releases": "https://github.com/kleZ799/clipmint/releases/latest",
+    "releases": f"https://github.com/{FORK_REPO}/releases",
+    # Feedback: a form for people without a GitHub account, and the issue
+    # chooser (review / bug / idea templates) for people with one.
+    "feedback-form": "https://docs.google.com/forms/d/e/1FAIpQLSeKlnIdlDfNkQfgL9-qewYUmEx48OT7G8rERA9k3Sa9QHqp_g/viewform",
+    "feedback-github": f"https://github.com/{FORK_REPO}/issues/new",
+    # A one-question poll: reply A, B or C on the issue. Opens in the browser.
+    "poll": "https://github.com/kleZ799/clipmint/issues/44",
     # Uploading to YouTube. The API policies require the app to link each of
     # these (YouTube API Services Developer Policies, III.A.1 and III.A.2).
     "youtube-terms": "https://www.youtube.com/t/terms",
     "google-privacy": "https://policies.google.com/privacy",
-    "privacy": "https://klez799.github.io/clipmint/privacy.html",
+    "privacy": SITE_URL + "privacy.html",
+    # ClipMint's own site: downloads, screenshots, the comparison page.
+    "site": SITE_URL,
     "google-permissions": "https://security.google.com/settings/security/permissions",
     # A free key for the stock footage B-roll is drawn from.
     "pexels-key": "https://www.pexels.com/api/",
+    # The fallback library's free key (shown once signed in).
+    "pixabay-key": "https://pixabay.com/api/docs/",
+    # Where Instagram posts can be scheduled, since the app cannot post there.
+    "meta-planner": "https://business.facebook.com/latest/content_calendar",
 }
 
 
@@ -859,13 +1582,91 @@ async def open_upload(what: str = "upload") -> dict:
     The URL is looked up, never received. This opens a page outside the app's
     own window, so it must not be steerable by anything the page sends.
     """
-    import webbrowser
+    from webapp import opener
 
     url = EXTERNAL_LINKS.get(what)
     if url is None:
         raise HTTPException(400, "Unknown link.")
-    ok = await asyncio.to_thread(webbrowser.open, url)
+    ok = await asyncio.to_thread(opener.open_url, url)
     return {"opened": ok, "url": url}
+
+
+# The feedback form's question IDs, for opening it with answers already in.
+# They come from the published form: delete a question and Google simply
+# ignores its stale ID, so a mismatch costs the pre-fill, nothing more.
+FEEDBACK_RATING_FIELD = "entry.1388483266"
+FEEDBACK_OS_FIELD = "entry.873151512"
+# What someone typed in the app goes into the question it answers.
+FEEDBACK_TEXT_FIELDS = {
+    "good": "entry.406212668",      # What worked?
+    "wrong": "entry.441834072",     # What broke, annoyed you or got in the way?
+    "idea": "entry.1253016224",     # One thing you'd add or change
+}
+# Windows stops opening links a little past 2,000 characters.
+FEEDBACK_URL_MAX = 2000
+
+
+def feedback_url(rating: int = 0, kind: str = "", text: str = "") -> str:
+    """The feedback form, with what the app already knows filled in."""
+    import sys
+    from urllib.parse import urlencode
+
+    from shorts_generator.version import APP_VERSION
+
+    params = {"usp": "pp_url"}
+    if 1 <= rating <= 5:
+        params[FEEDBACK_RATING_FIELD] = str(rating)
+    params[FEEDBACK_OS_FIELD] = {"win32": "Windows", "darwin": "Mac"}.get(sys.platform, "Linux")
+    base = EXTERNAL_LINKS["feedback-form"] + "?"
+    field = FEEDBACK_TEXT_FIELDS.get(kind)
+    text = text.strip()
+    if not field or not text:
+        return base + urlencode(params)
+
+    # A report about a fault is hard to act on without the version.
+    tail = f"\n(ClipMint {APP_VERSION})" if kind == "wrong" else ""
+
+    def build(length: int) -> str:
+        cut = text if length >= len(text) else text[:length] + "…"
+        return base + urlencode({**params, field: cut + tail})
+
+    # Hindi or Japanese takes nine characters of link per letter, so the
+    # length that fits has to be measured, not guessed.
+    if len(build(len(text))) <= FEEDBACK_URL_MAX:
+        return build(len(text))
+    low, high = 0, len(text) - 1
+    while low < high:
+        mid = (low + high + 1) // 2
+        if len(build(mid)) <= FEEDBACK_URL_MAX:
+            low = mid
+        else:
+            high = mid - 1
+    return build(low)
+
+
+class FeedbackNote(BaseModel):
+    kind: str = Field("", max_length=10)
+    text: str = Field("", max_length=1000)
+
+
+@app.post("/api/open-feedback")
+async def open_feedback(note: FeedbackNote, rating: int = 0) -> dict:
+    """Open the feedback form with the star the user tapped already chosen.
+
+    The page sends a number and the user's own words, never a URL, so this is
+    as unsteerable as open-upload. The app sends nothing anywhere itself: the form opens in the
+    browser and the person presses Submit, or doesn't.
+    """
+    from webapp import opener
+
+    from urllib.parse import parse_qs, urlsplit
+
+    url = feedback_url(rating, note.kind, note.text)
+    ok = await asyncio.to_thread(opener.open_url, url)
+    field = FEEDBACK_TEXT_FIELDS.get(note.kind)
+    filled = parse_qs(urlsplit(url).query).get(field, [""])[0] if field else ""
+    return {"opened": ok, "url": url,
+            "shortened": bool(field) and note.text.strip() not in filled}
 
 
 # --- uploading to YouTube -------------------------------------------------
@@ -888,6 +1689,12 @@ class YoutubeUploadRequest(BaseModel):
     publish_at: Optional[str] = None
     made_for_kids: bool = False
     category: str = "22"
+    # Which connected channel it goes to. Empty means the default one.
+    account: str = ""
+
+
+class YoutubeAccountRequest(BaseModel):
+    account: str = ""
 
 
 class YoutubeOpenRequest(BaseModel):
@@ -918,7 +1725,7 @@ async def youtube_connect(request: Request) -> dict:
     app window. The redirect comes back to this same local server, on the
     loopback address Google allows for desktop apps.
     """
-    import webbrowser
+    from webapp import opener
     from . import youtube_upload
 
     port = request.url.port or 80
@@ -927,7 +1734,7 @@ async def youtube_connect(request: Request) -> dict:
         url = await asyncio.to_thread(youtube_upload.begin_connect, redirect)
     except youtube_upload.NotConnected as e:
         raise HTTPException(400, str(e))
-    await asyncio.to_thread(webbrowser.open, url)
+    await asyncio.to_thread(opener.open_url, url)
     return await asyncio.to_thread(youtube_upload.status)
 
 
@@ -938,17 +1745,99 @@ async def youtube_callback(state: str = "", code: str = "", error: str = "") -> 
     from . import youtube_upload
 
     problem = await asyncio.to_thread(youtube_upload.finish_connect, state, code, error)
+    avatar = handle = ""
     if problem:
         head, text = "YouTube wasn't connected", problem
     else:
-        who = youtube_upload.status().get("channel_title")
+        st = youtube_upload.status()
+        who = st.get("connected_title")
+        acct = next((a for a in st.get("accounts", []) if a.get("channel_title") == who), {})
+        avatar, handle = acct.get("avatar", ""), acct.get("channel_handle", "")
         head = f"Connected to {who}" if who else "YouTube is connected"
-        text = "You can close this tab and go back to ClipMint."
-    page = f"""<!doctype html><meta charset="utf-8"><title>ClipMint</title>
-<style>body{{font:16px/1.5 system-ui,sans-serif;background:#0f0f0f;color:#f1f1f1;
-display:grid;place-items:center;min-height:100vh;margin:0;padding:16px}}
-main{{max-width:460px;text-align:center}}h1{{font-size:22px}}p{{color:#aaa}}</style>
-<main><h1>{html.escape(head)}</h1><p>{html.escape(text)}</p></main>"""
+        text = ("ClipMint can now upload your Shorts to this channel. "
+                "You can close this tab and go back to the app.")
+    ok = not problem
+    if avatar.startswith("data:image/"):
+        face = f'<img class="av" src="{html.escape(avatar)}" alt="">'
+    else:
+        face = f'<div class="av ph">{html.escape((head.split(" ", 2)[-1][:1] or "Y").upper())}</div>'
+    badge = ('<path d="M5 12.5l4.5 4.5L19 7.5"/>' if ok
+             else '<path d="M7 7l10 10M17 7L7 17"/>')
+    links = "".join(
+        f'<a class="lk {cls}" href="{html.escape(EXTERNAL_LINKS[key])}" target="_blank" rel="noopener">'
+        f'<b>{label}</b><i>{sub}</i></a>'
+        for key, cls, label, sub in (
+            ("author-subscribe", "yt", "Subscribe", "YouTube"),
+            ("author-github", "gh", "Star", "GitHub"),
+            ("author-linkedin", "li", "Connect", "LinkedIn"),
+            ("author-discord", "dc", "Join", "Discord"),
+        ))
+    quote = ("the best clip in your video is already there. "
+             "you just haven't cut it yet." if ok else
+             "nothing broke for good. hit connect again and it'll go through.")
+    page = f"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{"Connected" if ok else "Not connected"} · ClipMint</title>
+<style>
+:root{{--bg:#0f0f0f;--card:#181818;--raised:#212121;--line:#303030;--text:#f1f1f1;--t2:#aaa;--t3:#717171;
+--red:#ff0033;--good:#2ba640;--bad:#ff4e45}}
+*{{box-sizing:border-box}}
+body{{font:15px/1.55 "Roboto",system-ui,sans-serif;color:var(--text);margin:0;padding:24px;min-height:100vh;
+display:grid;place-items:center;background:var(--bg);
+background-image:radial-gradient(600px 320px at 50% -60px,rgba(255,0,51,.22),transparent 70%)}}
+.card{{width:100%;max-width:440px;background:var(--card);border:1px solid var(--line);border-radius:18px;
+overflow:hidden;box-shadow:0 24px 70px #000a;animation:in .4s ease-out}}
+@keyframes in{{from{{opacity:0;transform:translateY(10px) scale(.98)}}}}
+.strip{{height:4px;background:linear-gradient(90deg,var(--red),#ff5577,var(--red))}}
+.top{{padding:32px 30px 24px;text-align:center}}
+.who{{position:relative;width:84px;height:84px;margin:0 auto 18px}}
+.av{{width:84px;height:84px;border-radius:50%;object-fit:cover;display:block;border:2px solid var(--line)}}
+.ph{{display:grid;place-items:center;background:var(--raised);font-size:34px;font-weight:600;color:var(--t2)}}
+.badge{{position:absolute;right:-4px;bottom:-4px;width:30px;height:30px;border-radius:50%;
+background:var(--{"good" if ok else "bad"});border:3px solid var(--card);display:grid;place-items:center;
+animation:pop .45s .2s both cubic-bezier(.3,1.6,.6,1)}}
+@keyframes pop{{from{{transform:scale(0)}}}}
+.badge svg{{width:16px;height:16px;fill:none;stroke:#fff;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}}
+h1{{font-size:21px;font-weight:600;margin:0 0 4px;word-break:break-word}}
+.handle{{color:var(--t3);font-size:13px;margin:0 0 12px}}
+p{{color:var(--t2);margin:0}}
+.quote{{margin:20px 0 0;padding:14px 16px;border-left:3px solid var(--red);background:var(--raised);
+border-radius:0 10px 10px 0;text-align:left;color:var(--text);font-style:italic;font-size:14px}}
+.quote span{{display:block;margin-top:6px;font-style:normal;color:var(--t3);font-size:12px}}
+.about{{border-top:1px solid var(--line);padding:22px 30px 26px;background:#141414}}
+.me{{display:flex;gap:12px;align-items:center;margin-bottom:12px}}
+.me-av{{width:42px;height:42px;border-radius:50%;object-fit:cover;border:2px solid var(--red);background:var(--red);display:grid;place-items:center;
+font-weight:700;font-size:18px;color:#fff;flex:none}}
+.me b{{display:block;font-weight:600}}.me i{{font-style:normal;color:var(--t3);font-size:12.5px}}
+.ask{{font-size:13.5px;margin-bottom:16px}}
+.links{{display:grid;grid-template-columns:1fr 1fr;gap:8px}}
+.lk{{display:flex;flex-direction:column;padding:10px 12px;border-radius:10px;background:var(--raised);
+border:1px solid var(--line);color:var(--text);text-decoration:none;transition:.15s}}
+.lk:hover{{border-color:var(--red);transform:translateY(-1px)}}
+.lk b{{font-weight:600;font-size:13.5px}}.lk i{{font-style:normal;color:var(--t3);font-size:12px}}
+.lk.yt{{background:var(--red);border-color:var(--red)}}.lk.yt i{{color:#ffd6de}}
+.lk.yt:hover{{background:#e6002e}}
+.foot{{display:flex;justify-content:space-between;align-items:center;margin-top:18px;font-size:12.5px;color:var(--t3)}}
+.brand{{display:flex;gap:7px;align-items:center}}.brand b{{color:var(--text)}}
+.mark{{width:20px;height:14px;background:var(--red);border-radius:4px;display:grid;place-items:center}}
+.mark::after{{content:"";border-left:6px solid #fff;border-top:3.5px solid transparent;border-bottom:3.5px solid transparent;margin-left:1px}}
+.close{{font:inherit;color:var(--t2);background:none;border:0;cursor:pointer;padding:0}}.close:hover{{color:var(--text)}}
+</style>
+<main class="card"><div class="strip"></div>
+<section class="top">
+<div class="who">{face}<span class="badge"><svg viewBox="0 0 24 24">{badge}</svg></span></div>
+<h1>{html.escape(head)}</h1>
+{f'<p class="handle">{html.escape(handle)}</p>' if handle else ''}
+<p>{html.escape(text)}</p>
+<p class="quote">&ldquo;{html.escape(quote)}&rdquo;<span>&mdash; parth</span></p>
+</section>
+<section class="about">
+<div class="me"><img class="me-av" src="/static/author.jpg" alt="Parth Bhadana"><span><b>Hey, I&rsquo;m Parth</b><i>I build ClipMint, alone, for free</i></span></div>
+<p class="ask">Welcome in. If ClipMint saves you hours of editing, following along is the one thing I ask. It keeps this going.</p>
+<div class="links">{links}</div>
+<div class="foot"><span class="brand"><span class="mark"></span><span>Clip<b>Mint</b></span></span>
+<button class="close" onclick="window.close()">Close tab &rarr;</button></div>
+</section>
+</main>"""
     return HTMLResponse(page, status_code=200 if not problem else 400)
 
 
@@ -982,18 +1871,50 @@ async def performance_check() -> dict:
     return await asyncio.to_thread(youtube_stats.check_in_background, STORE)
 
 
-@app.post("/api/youtube/disconnect")
-async def youtube_disconnect() -> dict:
-    """Give the permission back, and forget every upload record with it."""
+@app.post("/api/youtube/default")
+async def youtube_default(req: YoutubeAccountRequest) -> dict:
+    """Which connected channel the upload form starts on."""
     from . import youtube_upload
-    await asyncio.to_thread(STORE.forget_youtube)
-    youtube_stats.forget()
-    return await asyncio.to_thread(youtube_upload.disconnect)
+    try:
+        return await asyncio.to_thread(youtube_upload.set_default, req.account)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.post("/api/youtube/disconnect")
+async def youtube_disconnect(req: Optional[YoutubeAccountRequest] = None) -> dict:
+    """Give one channel's permission back -- or every channel's, with no
+    account named -- and forget the upload records that came with it."""
+    from shorts_generator import profiles
+    from . import youtube_upload
+    account = (req.account if req else "") or ""
+    st = await asyncio.to_thread(youtube_upload.status)
+    going = [a for a in st["accounts"] if not account or a["id"] == account]
+    if account and not going:
+        raise HTTPException(404, "That channel isn't connected.")
+    if any(youtube_upload.busy(a["id"]) for a in going):
+        raise HTTPException(409, "Clips are still uploading to that channel. Disconnect it "
+                                 "when they have finished.")
+    everything = len(going) == len(st["accounts"])
+    if everything and len(profiles.all_profiles()) == 1:
+        # The only channel anywhere: every record was made through it.
+        await asyncio.to_thread(STORE.forget_youtube, False, None, True)
+    else:
+        # Only these channels' records go: the others are still connected,
+        # and theirs are still allowed to be kept. Records from before they
+        # named their channel were made on Main's default one.
+        legacy_owner = profiles.active_id() == profiles.MAIN
+        for a in going:
+            await asyncio.to_thread(STORE.forget_youtube, False, a["channel_id"] or "-",
+                                    legacy_owner and a["default"])
+    if everything:
+        youtube_stats.forget()
+    return await asyncio.to_thread(youtube_upload.disconnect, account)
 
 
 @app.post("/api/jobs/{job_id}/clips/{filename}/youtube")
 async def youtube_upload_clip(job_id: str, filename: str, req: YoutubeUploadRequest) -> dict:
-    """Send one clip to the connected channel, in the background.
+    """Send one clip to a connected channel, in the background.
 
     The metadata is whatever is in the boxes when Upload is pressed, not what
     was last saved -- what the person can see is what goes to YouTube.
@@ -1024,7 +1945,8 @@ async def youtube_upload_clip(job_id: str, filename: str, req: YoutubeUploadRequ
             STORE.replace_clip(job, name, {"youtube": result})
 
     try:
-        uid = youtube_upload.start_upload(f"{job.id}/{safe}", path, meta, record)
+        uid = youtube_upload.start_upload(f"{job.id}/{safe}", path, meta, record,
+                                          account=req.account)
     except youtube_upload.NotConnected as e:
         raise HTTPException(409, str(e))
     return youtube_upload.upload_status(uid) or {"id": uid}
@@ -1042,13 +1964,13 @@ async def youtube_upload_progress(upload_id: str) -> dict:
 @app.post("/api/youtube/open")
 async def youtube_open(req: YoutubeOpenRequest) -> dict:
     """Open an uploaded video in the user's browser, by its id only."""
-    import webbrowser
+    from webapp import opener
 
     if not re.fullmatch(r"[A-Za-z0-9_-]{6,20}", req.video_id or ""):
         raise HTTPException(400, "That isn't a YouTube video id.")
     url = (f"https://studio.youtube.com/video/{req.video_id}/edit" if req.where == "studio"
            else f"https://youtube.com/shorts/{req.video_id}")
-    ok = await asyncio.to_thread(webbrowser.open, url)
+    ok = await asyncio.to_thread(opener.open_url, url)
     return {"opened": ok, "url": url}
 
 
@@ -1079,6 +2001,22 @@ def _override_kind(spec: LayoutSpec, kind: Optional[str]) -> None:
     spec.content_kind = kind
     if spec.apply_kind():
         spec.notes.append(f"framing → follows the face, for a {content_kinds.LABELS[kind]}")
+    spec.validate()
+
+
+def _override_count(spec: LayoutSpec, req: CountChoice) -> None:
+    """Apply the clip-count control, unless the words named a count.
+
+    "Give me 15" was typed, so it is as deliberate as the control and more
+    specific than "Auto" -- the same rule every other setting follows.
+    """
+    if spec.count_from_words or spec.time_ranges:
+        return
+    if req.auto_clips:
+        spec.auto_clips = True
+    elif req.num_clips:
+        spec.auto_clips = False
+        spec.num_clips = int(req.num_clips)
     spec.validate()
 
 
@@ -1158,6 +2096,7 @@ async def layout_preview(req: LayoutPreviewRequest) -> dict:
     _override_aspect(spec, req.aspect_ratio)
     _override_kind(spec, req.content_kind)
     _override_edit(spec, req)
+    _override_count(spec, req)
     return {"spec": spec.to_dict(), "summary": spec.describe(),
             "notes": spec.notes, "warning": spec.warning(),
             "reply": spec.reply, "reading": reading}
@@ -1205,21 +2144,80 @@ async def upload(file: UploadFile = File(...)) -> dict:
             "size": dest.stat().st_size}
 
 
+def _uploaded_video(source: str) -> Path:
+    """The copied video a subtitle file is for. Nothing outside the upload folder."""
+    path = Path(source).resolve()
+    try:
+        path.relative_to(UPLOAD_DIR.resolve())
+    except ValueError:
+        path = None
+    if path is None or path.suffix.lower() not in VIDEO_SUFFIXES or not path.is_file():
+        raise HTTPException(400, "Add the video file first, then its .srt.")
+    if any(j["status"] in ("queued", "running") and j["source"] == str(path)
+           for j in STORE.list()):
+        raise HTTPException(409, "This video is being worked on. Wait for it to finish.")
+    return path
+
+
+@app.post("/api/upload-srt")
+async def upload_srt(source: str = Form(...), file: UploadFile = File(...)) -> dict:
+    """Use a subtitle file as an uploaded video's transcript, so none is made."""
+    from shorts_generator.local import srt_import
+
+    video = _uploaded_video(source)
+    if Path(file.filename or "").suffix.lower() != ".srt":
+        raise HTTPException(400, "That isn't an .srt file.")
+    raw = await file.read(srt_import.MAX_BYTES + 1)
+    if len(raw) > srt_import.MAX_BYTES:
+        raise HTTPException(400, "That .srt is too big to be subtitles.")
+    try:
+        said = await asyncio.to_thread(srt_import.attach, str(video), raw)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"name": os.path.basename(file.filename or ""), **said}
+
+
+@app.delete("/api/upload-srt")
+async def remove_srt(source: str) -> dict:
+    from shorts_generator.local import srt_import
+
+    await asyncio.to_thread(srt_import.detach, str(_uploaded_video(source)))
+    return {"removed": True}
+
+
+# Ranking is the first stage that needs the LLM, and it comes after the
+# download and the transcription -- many minutes into a long video. Without a
+# key a run can only fail there, so it is refused before any of that work.
+# A status of its own, so the page can open the key setup on the code rather
+# than by matching these words.
+NO_KEY_STATUS = 428
+NO_KEY_MESSAGE = ("Add a free API key first. Picking the best moments needs one, "
+                  "so without it the run would stop after the download.")
+
+
+def _require_llm_key() -> None:
+    from shorts_generator import user_config
+    if not user_config.has_llm_key():
+        raise HTTPException(NO_KEY_STATUS, NO_KEY_MESSAGE)
+
+
 @app.post("/api/jobs")
 async def create_job(req: JobRequest) -> dict:
     source = req.source.strip()
     if not source:
         raise HTTPException(400, "No source given")
+    _require_llm_key()
 
     spec, _ = await _read_prompt(req.prompt, req.use_llm, JOB_READ_SECONDS)
     _override_aspect(spec, req.aspect_ratio)
     _override_kind(spec, req.content_kind)
+    # Set before the edit controls: validate() inside _override_edit is what
+    # switches the other edits off for a captions-only run.
+    spec.captions_only = bool(req.captions_only)
     _override_edit(spec, req)
-    if req.hook_replay is not None:
+    if req.hook_replay is not None and not spec.captions_only:
         spec.hook_replay = bool(req.hook_replay)
-    if req.num_clips:
-        spec.num_clips = req.num_clips
-        spec.validate()
+    _override_count(spec, req)
 
     # A quality named in the words ("720 is fine") wins over the control, the
     # same way every other setting the words name does.
@@ -1254,6 +2252,7 @@ async def library() -> dict:
             "source_title": snap["source_title"],
             "shorts_dir": snap["shorts_dir"],
             "restored": snap["restored"],
+            "status": snap["status"],
             "clips": clips,
         })
     return {"runs": runs, "count": sum(len(r["clips"]) for r in runs)}
@@ -1408,11 +2407,21 @@ async def _rerender(job, clip: dict, highlight: dict, mute: bool, what: str):
     # to one render of it: a trim or a caption fix afterwards keeps it.
     highlight.setdefault("frame", clip.get("frame"))
     highlight.setdefault("caption_y", clip.get("caption_y"))
+    highlight.setdefault("cam_mark", clip.get("cam_mark"))
+    highlight.setdefault("overlay_text", clip.get("overlay_text"))
+    highlight.setdefault("overlay_mode", clip.get("overlay_mode"))
+    highlight.setdefault("text_layers", clip.get("text_layers"))
+    highlight.setdefault("zooms", clip.get("zooms"))
+    highlight.setdefault("music_track", clip.get("music_track"))
+    highlight.setdefault("reaction", clip.get("reaction"))
+    # The hook line comes from the clip's packaging, so a clip re-rendered
+    # for any reason keeps the words it was written with.
+    highlight.setdefault("seo", clip.get("seo"))
 
     def _render():
         out = render_highlights(job.source_path, [highlight], job.spec,
                                 out_dir=job.out_dir, name_prefix=prefix,
-                                language=job.language, kind=job_kind(job),
+                                language=caption_language(job), kind=job_kind(job),
                                 llm_fn=call_local_llm)
         return out[0] if out else {}
 
@@ -1498,6 +2507,8 @@ async def fix_captions(job_id: str, filename: str, req: CaptionFixRequest) -> di
                                  "end_time": clip["end_time"]}),
         "hook_replay_seconds": result.get("hook_replay_seconds"),
         "edit": result.get("edit"),
+        "music_track": result.get("music_track"),
+        "reaction": result.get("reaction"),
         "caption_words": words,
         "framing": framing.summary(result.get("layout")),
     })
@@ -1545,6 +2556,8 @@ async def trim_clip(job_id: str, filename: str, req: TrimRequest) -> dict:
         "duration": clip_length({**result, "start_time": start, "end_time": end}),
         "hook_replay_seconds": result.get("hook_replay_seconds"),
         "edit": result.get("edit"),
+        "music_track": result.get("music_track"),
+        "reaction": result.get("reaction"),
         # A new span is new words: whatever was heard and corrected before
         # belongs to the old one.
         "heard_words": result.get("heard_words"),
@@ -1589,15 +2602,19 @@ def _frame_geometry(job, clip: dict) -> dict:
     if spec.layout == "stacked" and not panel:
         # A clip rendered before its framing was kept: find the webcam again,
         # the same way the render did, to know which window it cut.
-        found = locate_webcam(job.source_path, float(clip["start_time"]),
-                              float(clip["end_time"]), corner=spec.webcam_corner,
-                              face_context_multiple=spec.face_zoom,
-                              panel_aspect=out_w / max(2, int(out_h * spec.cam_panel_fraction)))
+        if framing.can_split(src_w, src_h, out_w, out_h):
+            found = locate_webcam(job.source_path, float(clip["start_time"]),
+                                  float(clip["end_time"]), corner=spec.webcam_corner,
+                                  face_context_multiple=spec.face_zoom,
+                                  panel_aspect=out_w / max(2, int(out_h * spec.cam_panel_fraction)))
+        else:
+            found = {"full_frame": True}
         panel = framing.GAMEPLAY if found and not found.get("full_frame") else framing.PICTURE
         if panel == framing.GAMEPLAY:
             cam = {k: int(found[k]) for k in ("x", "y", "w", "h")}
         follows = bool(found and found.get("full_frame"))
     panel = panel or framing.PICTURE
+    mark = framing.normalise_cam(clip.get("cam_mark")) or spec.cam_mark
 
     if panel == framing.GAMEPLAY:
         win_w, win_h = framing.gameplay_window(src_w, src_h, out_w, out_h,
@@ -1608,7 +2625,8 @@ def _frame_geometry(job, clip: dict) -> dict:
     chosen = framing.normalise(clip.get("frame")) or {}
     x = chosen.get("x", saved.get("x"))
     y = chosen.get("y", saved.get("y"))
-    default_caption = caption_styles.caption_y(spec.layout, spec.aspect_ratio,
+    shown = framing.shown_layout(spec.layout, {"panel": panel})
+    default_caption = caption_styles.caption_y(shown, spec.aspect_ratio,
                                                spec.cam_panel_fraction,
                                                spec.caption_position)
     return {
@@ -1624,6 +2642,10 @@ def _frame_geometry(job, clip: dict) -> dict:
         "manual": bool(chosen),
         "moving": not chosen and x is None and follows,
         "cam": cam,
+        # Webcam-over-gameplay was asked for and this clip is the game alone:
+        # no face kept turning up in a corner, so there was no panel to make.
+        # Said in the editor, because otherwise it only ever reached the log.
+        "no_webcam": spec.layout == "stacked" and panel == framing.PICTURE and not follows,
         "caption_y": clip.get("caption_y") if clip.get("caption_y") is not None
         else default_caption,
         "caption_default": default_caption,
@@ -1631,6 +2653,11 @@ def _frame_geometry(job, clip: dict) -> dict:
         "caption_min": framing.CAPTION_Y_MIN,
         "caption_max": framing.CAPTION_Y_MAX,
         "has_captions": bool(clip.get("heard_words")),
+        # The webcam marked by hand -- on this clip, or for the whole run --
+        # as fractions of the source. Only the stacked layout has a webcam.
+        "can_mark_cam": spec.layout == "stacked",
+        "cam_mark": mark,
+        "cam_mark_run": bool(spec.cam_mark),
         "start": float(clip["start_time"]),
         "end": float(clip["end_time"]),
     }
@@ -1701,6 +2728,13 @@ class FrameRequest(BaseModel):
     # the layout's own place.
     caption_y: Optional[float] = None
     caption_auto: bool = False
+    # A webcam rectangle marked by hand, as fractions of the source
+    # ({x, y, w, h}), or cam_auto=True to find it automatically again.
+    cam: Optional[dict] = None
+    cam_auto: bool = False
+    # Use the marked webcam for every clip in the run, not only this one.
+    # The others are rendered again in the background.
+    cam_all: bool = False
 
 
 @app.put("/api/jobs/{job_id}/clips/{filename}/frame")
@@ -1717,6 +2751,20 @@ async def set_frame(job_id: str, filename: str, req: FrameRequest) -> dict:
     cap_y = None if req.caption_auto else framing.caption_y(req.caption_y)
     if cap_y is None and not req.caption_auto:
         cap_y = clip.get("caption_y")
+    if req.cam is not None and job.spec.layout != "stacked":
+        raise HTTPException(400, "Only the webcam-over-gameplay layout has a webcam to mark.")
+    mark = framing.normalise_cam(req.cam) if req.cam is not None else None
+    if req.cam is not None and not mark:
+        raise HTTPException(400, "Draw a box around the webcam, a little bigger than the face.")
+    if req.cam_auto:
+        cam_mark = None
+        if req.cam_all:
+            job.spec.cam_mark = None
+    else:
+        cam_mark = mark or clip.get("cam_mark")
+    if mark and req.cam_all:
+        job.spec.cam_mark = mark
+        job.spec.validate()
 
     highlight = {
         "title": clip.get("title") or "Clip",
@@ -1725,6 +2773,9 @@ async def set_frame(job_id: str, filename: str, req: FrameRequest) -> dict:
         "score": clip.get("score"),
         "frame": frame,
         "caption_y": cap_y,
+        "cam_mark": cam_mark,
+        "overlay_text": clip.get("overlay_text"),
+        "overlay_mode": clip.get("overlay_mode"),
     }
     if clip.get("heard_words"):
         highlight["heard_words"] = clip["heard_words"]
@@ -1742,8 +2793,225 @@ async def set_frame(job_id: str, filename: str, req: FrameRequest) -> dict:
                                  "end_time": clip["end_time"]}),
         "hook_replay_seconds": result.get("hook_replay_seconds"),
         "edit": result.get("edit"),
+        "music_track": result.get("music_track"),
+        "reaction": result.get("reaction"),
         "frame": frame,
         "caption_y": cap_y,
+        "cam_mark": cam_mark,
+        "framing": framing.summary(result.get("layout")),
+        "edited": True,
+    })
+    if req.cam_all and (mark or req.cam_auto):
+        # Every other clip in the run, with the same webcam. Queued like a
+        # retry, so it shows on the run's card and can be stopped.
+        STORE._persist(job)
+        others = [c["file"] for c in job.clips
+                  if c.get("url") and c.get("file") != (updated or {}).get("file")]
+        for name in others:
+            STORE.replace_clip(job, name, {"cam_mark": None})
+        if others:
+            try:
+                STORE.rerender_clips(job, others, "with the webcam where you marked it"
+                                     if mark else "finding the webcam automatically")
+            except ValueError as e:
+                print(f"[frame] could not re-render the other clips ({e})", flush=True)
+        if updated is not None:
+            updated = dict(updated, rerendering=len(others))
+    return updated or {}
+
+
+class OverlayRequest(BaseModel):
+    # What to burn over the clip, and how: "hook" over its first seconds,
+    # "title" for the whole clip, or "off" for nothing.
+    text: str = ""
+    mode: str = "hook"
+    # Text boxes of the creator's own (issue #43): captions.normalise_layers.
+    # None leaves the clip's as they are.
+    layers: Optional[list] = None
+    # Put the same boxes on every other clip of the run, too.
+    layers_all: bool = False
+
+
+@app.put("/api/jobs/{job_id}/clips/{filename}/text")
+async def set_overlay(job_id: str, filename: str, req: OverlayRequest) -> dict:
+    """Burn different words over a clip: its hook line or its title.
+
+    The model writes both, and once they are burned into the picture the
+    upload's title box cannot fix them. Rendered again from the same span,
+    with the same frame and the same corrected captions, so only the text
+    on screen changes.
+    """
+    from shorts_generator.autoedit import OVERLAY_MODES, overlay_text
+    from shorts_generator.captions import normalise_layers
+
+    job, clip = _editable_clip(job_id, filename)
+    layers = (normalise_layers(req.layers) if req.layers is not None
+              else normalise_layers(clip.get("text_layers")))
+    mode = (req.mode or "").strip().lower()
+    if mode not in OVERLAY_MODES:
+        raise HTTPException(400, "Show it as the hook line, as a title, or not at all.")
+    text = overlay_text(req.text)
+    if mode != "off" and not text:
+        raise HTTPException(400, "Type the words to show, or choose not to show any.")
+
+    highlight = {
+        "title": clip.get("title") or "Clip",
+        "start_time": float(clip["start_time"]),
+        "end_time": float(clip["end_time"]),
+        "score": clip.get("score"),
+        "overlay_text": text,
+        "overlay_mode": mode,
+        "text_layers": layers,
+    }
+    for key in ("heard_words", "caption_words"):
+        if clip.get(key):
+            highlight[key] = clip[key]
+    if clip.get("hook_replay_seconds") and clip.get("hook_peak") is not None:
+        highlight["hook_peak"] = clip["hook_peak"]
+
+    result, new_name = await _rerender(job, clip, highlight, bool(clip.get("muted")),
+                                       "re-title")
+    updated = STORE.replace_clip(job, clip["file"], {
+        "file": new_name,
+        "url": f"/api/jobs/{job.id}/clips/{new_name}",
+        "duration": clip_length({**result, "start_time": clip["start_time"],
+                                 "end_time": clip["end_time"]}),
+        "hook_replay_seconds": result.get("hook_replay_seconds"),
+        "edit": result.get("edit"),
+        "music_track": result.get("music_track"),
+        "reaction": result.get("reaction"),
+        "overlay_text": text,
+        "overlay_mode": mode,
+        "text_layers": layers,
+        "framing": framing.summary(result.get("layout")),
+        "edited": True,
+    })
+    if req.layers_all and updated is not None:
+        # The same boxes on the run's other clips, rendered again in the
+        # background like a webcam marked for the whole run. Timing is kept
+        # as typed; a box timed past a shorter clip's end just ends with it.
+        STORE._persist(job)
+        others = [c["file"] for c in job.clips
+                  if c.get("url") and c.get("file") != updated.get("file")]
+        for name in others:
+            STORE.replace_clip(job, name, {"text_layers": layers})
+        if others:
+            try:
+                STORE.rerender_clips(job, others, "with your text on it")
+            except ValueError as e:
+                print(f"[text] could not re-render the other clips ({e})", flush=True)
+        updated = dict(updated, rerendering=len(others))
+    return updated or {}
+
+
+class ReactionRequest(BaseModel):
+    # A file from the library as "tag/name", or "" to take the reaction off.
+    name: str = ""
+
+
+@app.put("/api/jobs/{job_id}/clips/{filename}/reaction")
+async def set_reaction(job_id: str, filename: str, req: ReactionRequest) -> dict:
+    """Swap a clip's reaction for another file in the library, or take it off.
+
+    Rendered again from the same span with everything else kept, like a new
+    title. A clip someone chose for keeps that choice through later renders.
+    """
+    from shorts_generator import reactions
+
+    job, clip = _editable_clip(job_id, filename)
+    name = (req.name or "").replace("\\", "/").strip()
+    if name and await asyncio.to_thread(reactions.resolve, name) is None:
+        raise HTTPException(400, "That file isn't in the reactions folder any more.")
+
+    highlight = {
+        "title": clip.get("title") or "Clip",
+        "start_time": float(clip["start_time"]),
+        "end_time": float(clip["end_time"]),
+        "score": clip.get("score"),
+        "reaction": name,
+    }
+    for key in ("heard_words", "caption_words", "hook_sentence", "virality_reason"):
+        if clip.get(key):
+            highlight[key] = clip[key]
+    if clip.get("hook_peak") is not None:
+        highlight["hook_peak"] = clip["hook_peak"]
+
+    result, new_name = await _rerender(job, clip, highlight, bool(clip.get("muted")),
+                                       "reaction")
+    updated = STORE.replace_clip(job, clip["file"], {
+        "file": new_name,
+        "url": f"/api/jobs/{job.id}/clips/{new_name}",
+        "duration": clip_length({**result, "start_time": clip["start_time"],
+                                 "end_time": clip["end_time"]}),
+        "hook_replay_seconds": result.get("hook_replay_seconds"),
+        "edit": result.get("edit"),
+        "music_track": result.get("music_track"),
+        "reaction": name,
+        "framing": framing.summary(result.get("layout")),
+        "edited": True,
+    })
+    return updated or {}
+
+
+@app.get("/api/jobs/{job_id}/clips/{filename}/action")
+async def find_action(job_id: str, filename: str) -> dict:
+    """Zooms toward the on-screen action in a clip as it is now, to start from.
+
+    Nothing is rendered: the Zoom panel shows them to adjust or drop, and
+    "Zoom in again" puts them in. Times are the clip file's own, which is
+    what the player shows.
+    """
+    from shorts_generator import action
+
+    job, clip = _editable_clip(job_id, filename)
+    path = _clip_path(job, clip["file"])
+    if not path.exists():
+        raise HTTPException(404, "That clip's file is gone.")
+    return {"zooms": await asyncio.to_thread(action.find, str(path))}
+
+
+class ZoomRequest(BaseModel):
+    # Zooms placed by hand (autoedit.normalise_zooms); [] takes them all off.
+    zooms: list = []
+
+
+@app.put("/api/jobs/{job_id}/clips/{filename}/zooms")
+async def set_zooms(job_id: str, filename: str, req: ZoomRequest) -> dict:
+    """Zoom in where the creator says, toward the point they picked (#43).
+
+    The automatic punch-ins follow speech, so on gameplay nobody talks over
+    they never come. Rendered again from the same span with everything else
+    kept; a zoom placed here replaces any automatic one at the same time.
+    """
+    from shorts_generator.autoedit import normalise_zooms
+
+    job, clip = _editable_clip(job_id, filename)
+    zooms = normalise_zooms(req.zooms)
+    highlight = {
+        "title": clip.get("title") or "Clip",
+        "start_time": float(clip["start_time"]),
+        "end_time": float(clip["end_time"]),
+        "score": clip.get("score"),
+        "zooms": zooms,
+    }
+    for key in ("heard_words", "caption_words", "hook_sentence", "virality_reason"):
+        if clip.get(key):
+            highlight[key] = clip[key]
+    if clip.get("hook_peak") is not None:
+        highlight["hook_peak"] = clip["hook_peak"]
+
+    result, new_name = await _rerender(job, clip, highlight, bool(clip.get("muted")),
+                                       "zoom")
+    updated = STORE.replace_clip(job, clip["file"], {
+        "file": new_name,
+        "url": f"/api/jobs/{job.id}/clips/{new_name}",
+        "duration": clip_length({**result, "start_time": clip["start_time"],
+                                 "end_time": clip["end_time"]}),
+        "hook_replay_seconds": result.get("hook_replay_seconds"),
+        "edit": result.get("edit"),
+        "music_track": result.get("music_track"),
+        "reaction": result.get("reaction"),
+        "zooms": zooms,
         "framing": framing.summary(result.get("layout")),
         "edited": True,
     })
@@ -1880,6 +3148,7 @@ async def continue_job(job_id: str) -> dict:
     everything already cached on disk.
     """
     job = _job_or_404(job_id)
+    _require_llm_key()
     try:
         job = STORE.carry_on(job)
     except ValueError as e:
@@ -1897,6 +3166,8 @@ async def retry_job(job_id: str, clips_only: bool = False) -> dict:
     make the second go start where the first stopped.
     """
     job = _job_or_404(job_id)
+    if not clips_only:      # re-rendering clips already ranked needs no ranking
+        _require_llm_key()
     try:
         job = STORE.retry_clips(job) if clips_only else STORE.retry(job)
     except ValueError as e:
@@ -1933,6 +3204,31 @@ async def resume_job(job_id: str) -> dict:
     return {"paused": False}
 
 
+@app.post("/api/jobs/{job_id}/stop")
+async def stop_job(job_id: str) -> dict:
+    """End a run now. What it made so far stays, to resume or delete later."""
+    job = _job_or_404(job_id)
+    try:
+        STORE.stop(job)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    return job.snapshot()
+
+
+@app.delete("/api/jobs/{job_id}")
+async def delete_job(job_id: str) -> dict:
+    """Delete a whole run: its clips, its folder and the video it downloaded.
+
+    The video the user picked from their own disk is never touched; only a
+    download in the app's own folder that no other run was made from.
+    """
+    job = _job_or_404(job_id)
+    try:
+        return await asyncio.to_thread(STORE.delete, job)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
 # --- updates --------------------------------------------------------------
 #
 # The page never supplies a URL. It asks "is there an update", and asks the
@@ -1964,7 +3260,10 @@ async def update_check() -> dict:
 @app.post("/api/update/install")
 async def update_install() -> dict:
     state = await asyncio.to_thread(updater.check)
-    if state["status"] not in ("update", "rollback") or not state["can_install"]:
+    # "ahead" is the way back from a pulled release (see updater.check). This
+    # used to test for "rollback", a status check() has never returned, so the
+    # page offered "Go back to 1.x" and the server refused it every time.
+    if state["status"] not in ("update", "ahead") or not state["can_install"]:
         raise HTTPException(400, state["reason"] or "There is nothing to install.")
     if not updater.INSTALL.start(state["_url"], state["_digest"]):
         raise HTTPException(409, "An update is already downloading.")

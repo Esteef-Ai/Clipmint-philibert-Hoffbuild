@@ -192,7 +192,8 @@ def _alert(message: str, *, error: bool = True) -> None:
             if not path:
                 continue
             try:
-                subprocess.run([path, *args], timeout=300)
+                from webapp import opener
+                subprocess.run([path, *args], timeout=300, env=opener.host_env())
             except Exception:
                 pass    # a missing dialog must not become the reason we can't exit
             return
@@ -217,28 +218,194 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-# A fixed port nobody else is likely to want, bound for the lifetime of the
-# process purely as a mutex. Windows refuses the second bind, which is the
-# whole trick.
+# The page keeps its settings (theme, language, the edit boxes, the channel
+# profile) in localStorage, and localStorage belongs to an origin, port
+# included. A new random port each launch was a new origin each launch, so a
+# tester found "all settings reset every time". These sit below the range
+# Windows hands out and reserves for Hyper-V, WSL2 and Docker; a random port
+# is only the last resort.
+_STEADY_PORTS = (37211, 37212, 41711, 41712)
+
+
+def _steady_port() -> int:
+    for port in _STEADY_PORTS:
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        return port
+    return _free_port()
+
+
+def _webview_storage() -> Optional[str]:
+    """Where the window keeps localStorage between launches."""
+    try:
+        from shorts_generator.user_config import config_dir
+        path = config_dir() / "webview"
+        path.mkdir(parents=True, exist_ok=True)
+        return str(path)
+    except Exception:
+        return None
+
+
+# On Windows the lock is a named mutex, which belongs to the login session and
+# depends on nothing else on the machine. It used to be a port, and Windows
+# reserves blocks of ports for Hyper-V, WSL2 and Docker -- on a machine where
+# the reserved block held this one, the bind was refused and every launch said
+# "already running" with no copy running at all.
+LOCK_MUTEX_NAME = "Local\\ClipMint-single-instance"
+ERROR_ALREADY_EXISTS = 183
+
+# Elsewhere, a fixed port bound for the lifetime of the process. The second
+# bind is refused with "address in use", and that refusal is the lock.
 LOCK_PORT = 50507
 
+# Returned when the lock could not be taken for a reason that says nothing
+# about another copy. Truthy, so main() carries on.
+_NO_LOCK = object()
 
-def _claim_single_instance() -> Optional[socket.socket]:
-    """Return a held socket, or None if this app is already running.
+
+def _claim_single_instance() -> Optional[object]:
+    """Return something to hold for the process lifetime, or None if this app
+    is already running.
 
     A slow start looks exactly like a dead one, so the natural reaction is to
     click the icon again. Four copies each unpacking themselves and loading
     the same models is how a slow start becomes a failed one -- so only the
-    first copy gets to run. SO_REUSEADDR is deliberately not set: the default
-    refusal is the lock.
+    first copy gets to run.
+
+    Only proof of another copy stops a launch. When the lock itself cannot be
+    taken, the app runs without it: a second copy is a nuisance, an app that
+    refuses to open is a dead end.
     """
+    if sys.platform == "win32":
+        return _claim_windows_mutex()
+    return _claim_lock_port()
+
+
+# How long a copy started by an update waits for the old one to leave. The old
+# one exits about 1.5 seconds after starting it; the rest is for a slow PC.
+UPDATE_HANDOVER_SECONDS = 30.0
+
+
+def _claim_after_update(timeout: float = UPDATE_HANDOVER_SECONDS) -> Optional[object]:
+    """Claim the lock, waiting for the outgoing copy if an update started us."""
+    # The name is webapp.updater.AFTER_UPDATE_ENV, spelled out because nothing
+    # from webapp is imported before the lock is held. Popped so that nothing
+    # this app starts inherits it.
+    #
+    # Versions up to 1.40.1 set no such name, but leave PyInstaller's stock
+    # one behind. This build uses its own instead (build_exe.py), so finding
+    # the stock one means an old version started us.
+    updated = os.environ.pop("CLIPMINT_AFTER_UPDATE", None)
+    updated = os.environ.pop("_PYI_ARCHIVE_FILE", None) or updated
+    lock = _claim_single_instance()
+    deadline = time.monotonic() + timeout
+    while lock is None and updated and time.monotonic() < deadline:
+        time.sleep(0.25)
+        lock = _claim_single_instance()
+    return lock
+
+
+def _app_windows(pid: Optional[int] = None) -> list:
+    """Handles of ClipMint's main window, hidden or not (Windows only).
+
+    Matched on the window class as well as the title, because an Explorer
+    window open on the Videos/ClipMint folder has the same title.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def look(hwnd, _):
+        title = ctypes.create_unicode_buffer(256)
+        kind = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(wintypes.HWND(hwnd), title, 256)
+        user32.GetClassNameW(wintypes.HWND(hwnd), kind, 256)
+        if title.value == APP_NAME and kind.value.startswith("WindowsForms10.Window"):
+            owner = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(owner))
+            if pid is None or owner.value == pid:
+                found.append(hwnd)
+        return True
+
+    user32.EnumWindows(look, 0)
+    return found
+
+
+def _reveal_window(pid: Optional[int] = None) -> bool:
+    """Bring ClipMint's window to the front. False if there is none to bring.
+
+    With a pid, only that process's window; without, whichever copy is running.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        SW_SHOW, SW_RESTORE = 5, 9
+        shown = False
+        for handle in _app_windows(pid):
+            hwnd = wintypes.HWND(handle)
+            # Async, so a busy copy cannot hang the one asking.
+            user32.ShowWindowAsync(
+                hwnd, SW_RESTORE if user32.IsIconic(hwnd) else SW_SHOW)
+            user32.SetForegroundWindow(hwnd)
+            shown = True
+        return shown
+    except Exception as e:
+        print(f"[{APP_NAME}] could not bring the window up ({e})", flush=True)
+        return False
+
+
+def _claim_windows_mutex() -> Optional[object]:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL,
+                                          wintypes.LPCWSTR)
+        handle = kernel32.CreateMutexW(None, False, LOCK_MUTEX_NAME)
+        last_error = ctypes.get_last_error()
+    except Exception as e:
+        print(f"[{APP_NAME}] single-instance lock unavailable ({e}); "
+              f"starting anyway", flush=True)
+        return _NO_LOCK
+
+    if not handle:
+        print(f"[{APP_NAME}] single-instance lock unavailable (Windows error "
+              f"{last_error}); starting anyway", flush=True)
+        return _NO_LOCK
+    if last_error == ERROR_ALREADY_EXISTS:
+        kernel32.CloseHandle(handle)
+        return None
+    # Never closed: Windows releases it when this process exits, however it
+    # exits, which is the whole point.
+    return handle
+
+
+def _claim_lock_port() -> Optional[object]:
+    import errno
+
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         s.bind(("127.0.0.1", LOCK_PORT))
         s.listen(1)
-    except OSError:
+    except OSError as e:
         s.close()
-        return None
+        if e.errno == errno.EADDRINUSE:
+            return None
+        print(f"[{APP_NAME}] could not take port {LOCK_PORT} as the "
+              f"single-instance lock ({e}); starting anyway", flush=True)
+        return _NO_LOCK
     return s
 
 
@@ -289,12 +456,39 @@ def _serve(port: int) -> None:
         traceback.print_exc()
 
 
+def _quit(code: int = 0) -> None:
+    """End the process now, whatever is still running in it.
+
+    Returning from main() is not enough. Python waits for its worker threads
+    before it exits, and yt-dlp downloads a stream's fragments on a thread
+    pool that does not give up when asked -- it finishes every fragment it
+    was handed first. Closing the window mid-download left a process with no
+    window downloading the whole stream, holding the single-instance lock,
+    so every click on the icon said "already running" and showed nothing.
+    Closing the window is quitting: the children go, then the process does.
+    """
+    try:
+        from shorts_generator import proc
+        proc.cancel()       # ffmpeg and friends, which os._exit would orphan
+    except Exception:
+        pass
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(code)
+
+
 def main() -> int:
     _prepare_environment()
     _attach_streams()   # after the chdir, so the log lands in the app's folder
 
-    lock = _claim_single_instance()
+    lock = _claim_after_update()
     if lock is None:
+        # Clicking the icon means "show me the app", so show it.
+        if _reveal_window():
+            return 0
         _alert(f"{APP_NAME} is already running.\n\n"
                f"Look for its window — if you just clicked the icon, the "
                f"first start can take a moment.", error=False)
@@ -320,7 +514,7 @@ def main() -> int:
     except Exception:
         pass        # a leftover file is not a reason to fail to start
 
-    port = _free_port()
+    port = _steady_port()
     url = f"http://127.0.0.1:{port}"
 
     print(f"[{APP_NAME}] starting engine on {url}", flush=True)
@@ -345,18 +539,24 @@ def main() -> int:
 
     if webview is not None:
         try:
-            webview.create_window(APP_NAME, url, width=1280, height=900,
-                                  min_size=(900, 640))
-            # http_server=False: we already run our own server.
-            webview.start()
-            return 0
+            window = webview.create_window(APP_NAME, url, width=1280,
+                                           height=900, min_size=(900, 640))
+            # Versions up to 1.40.4 start their replacement hidden, and they
+            # are the ones doing the restarting. Windows only applies that to
+            # the first show, so asking a second time brings the window up.
+            window.events.shown += lambda: _reveal_window(os.getpid())
+            # http_server=False: we already run our own server. pywebview's
+            # default private mode throws localStorage away on exit.
+            storage = _webview_storage()
+            webview.start(private_mode=storage is None, storage_path=storage)
+            _quit(0)
         except Exception as e:
             print(f"Native window unavailable ({e}); opening your browser instead.",
                   flush=True)
 
-    import webbrowser
+    from webapp import opener
     print(f"\n  {APP_NAME} is running at {url}\n  Close this window to quit.\n", flush=True)
-    webbrowser.open(url)
+    opener.open_url(url)
     try:
         while True:
             time.sleep(1)

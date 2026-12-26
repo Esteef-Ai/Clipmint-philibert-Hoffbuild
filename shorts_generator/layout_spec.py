@@ -86,11 +86,30 @@ def pick_output_size(src_w: int, src_h: int, aspect_ratio: str,
 LAYOUTS = ("stacked", "facetrack", "center")
 # The LayoutSpec fields that describe the edit rather than the framing.
 EDIT_FIELDS = ("captions", "caption_font", "caption_color", "caption_text_color",
-               "caption_position", "cut_pauses", "punch_ins", "emoji", "broll", "logo")
+               "caption_position", "caption_size", "caption_box", "cut_pauses", "punch_ins", "emoji", "broll", "logo",
+               "title_on_screen", "hook_line", "music", "music_level", "sfx", "reactions",
+               "voice_boost", "action_zooms")
 
 
 QUALITIES = ("best", "1080", "720")
-MAX_CLIPS = 10
+# Ten is the default (see LayoutSpec.num_clips); this is how many one run
+# may be asked for. It was ten, then thirty, and a tester asked three times
+# for more: a four-hour stream holds far more than thirty Shorts, and someone
+# posting three a day runs through thirty in ten days.
+MAX_CLIPS = 100
+
+# "Auto" makes one clip per this many minutes of source, so the count grows
+# with the video instead of being the same ten for a 15-minute vlog and a
+# 6-hour stream. Four minutes is about how often a lively stream or podcast
+# has a moment worth posting; a quiet one simply comes back with fewer.
+AUTO_MINUTES_PER_CLIP = 4.0
+AUTO_MIN_CLIPS = 3
+
+
+def clips_for_length(seconds: float) -> int:
+    """How many clips "Auto" asks for, for a source this long."""
+    n = int(round(max(0.0, float(seconds or 0)) / 60.0 / AUTO_MINUTES_PER_CLIP))
+    return max(AUTO_MIN_CLIPS, min(MAX_CLIPS, n))
 
 
 def _clean_asks(asks) -> List[Dict]:
@@ -125,6 +144,8 @@ def _has_logo() -> bool:
     except Exception:
         return False
 CORNERS = ("bottom-left", "bottom-right", "top-left", "top-right")
+# No corner named: the renderer searches all four (gaming_layout.AUTO).
+AUTO_CORNER = "auto"
 
 
 @dataclass
@@ -133,12 +154,21 @@ class LayoutSpec:
 
     layout: str = "stacked"
     aspect_ratio: str = "9:16"
-    webcam_corner: str = "bottom-left"
+    webcam_corner: str = AUTO_CORNER
     cam_panel_fraction: float = 0.42
     face_zoom: float = 5.0
-    # Ten is the ceiling and the default: one run should hand back a full
-    # week's posting slate, ranked, rather than three clips and another wait.
+    # The webcam's rectangle in the source, marked by hand for the whole run
+    # (framing.normalise_cam), or None to find it automatically per clip.
+    cam_mark: Optional[Dict] = None
+    # Ten by default: one run should hand back a full week's posting slate,
+    # ranked, rather than three clips and another wait. Up to MAX_CLIPS on request.
     num_clips: int = 10
+    # Let the count follow the video's length (clips_for_length), worked out
+    # once the source's duration is known. Off whenever the words name a count.
+    auto_clips: bool = False
+    # Whether the prompt's own words named the count, so a control set to
+    # "Auto" or a number does not quietly override "give me 15".
+    count_from_words: bool = False
     # Render at the best size the source actually supports rather than the
     # platform-minimum preset. Off means always use ASPECT_PRESETS.
     match_source_quality: bool = True
@@ -178,6 +208,11 @@ class LayoutSpec:
     caption_color: str = ""
     caption_text_color: str = ""
     caption_position: str = "auto"
+    # How big the words are over the style's own size (captions.SIZES).
+    caption_size: str = "m"
+    # The dark box behind the hook line, the title and the Clean style. Off
+    # outlines the letters instead; testers asked how to take the box away.
+    caption_box: bool = True
     # Take out quiet pauses and "um"s. A pause with sound in it is kept.
     cut_pauses: bool = True
     # Zoom in on the lines said with emphasis.
@@ -185,11 +220,36 @@ class LayoutSpec:
     # Pop an emoji over words that name a feeling or a thing.
     emoji: bool = False
     # Stock footage over lines that name something filmable. Needs a Pexels
-    # key, and never runs on a stream.
+    # or Pixabay key, and never runs on a stream.
     broll: bool = False
     # Put the channel's logo (Settings, brand.py) in a corner. Does nothing
     # until a logo has been uploaded.
     logo: bool = True
+    # The clip's title across the top for the whole clip, instead of the hook
+    # line for its first seconds. Shown even with captions off.
+    title_on_screen: bool = False
+    # The short hook line over the first seconds, which rides with the
+    # captions. A tester wanted captions without it and found no way to say so.
+    hook_line: bool = True
+    # A track from the channel's music folder under each clip, ducked under
+    # speech, and how loud: "low", "medium" or "high" (sound.py).
+    music: bool = False
+    music_level: str = "medium"
+    # The voice lifted over the game sound: "off", "some" or "lots" (sound.py).
+    voice_boost: str = "off"
+    # Zooms toward the on-screen action, found from motion (action.py). Only
+    # on the gameplay-only layout, where there is no webcam to zoom out of.
+    action_zooms: bool = False
+    # Whoosh on punch-ins, pop on emoji, boom on the peak, and the channel's
+    # own sounds when their names are said.
+    sfx: bool = False
+    # One image or sound from the channel's reaction library on each clip's
+    # big moment, picked by mood (reactions.py).
+    reactions: bool = False
+    # "Captions only": the whole video with captions burned in, nothing cut,
+    # no clip picking. validate() turns every other edit off while it is set,
+    # so it cannot quietly cut anything the way a full run would.
+    captions_only: bool = False
     # Which of the edit settings above the prompt's own words decided, so the
     # interface can show the words won rather than silently ignoring them.
     edit_from_words: List[str] = field(default_factory=list)
@@ -224,21 +284,41 @@ class LayoutSpec:
         if self.aspect_ratio not in ASPECT_PRESETS:
             self.aspect_ratio = "9:16"
         if self.webcam_corner not in CORNERS:
-            self.webcam_corner = "bottom-left"
+            self.webcam_corner = AUTO_CORNER
         # Below ~0.15 the webcam is unreadable; above ~0.75 there's no gameplay left.
         self.cam_panel_fraction = max(0.15, min(0.75, float(self.cam_panel_fraction)))
         # Below 2x the crop is inside the face; above 12x the webcam is a speck.
         self.face_zoom = max(2.0, min(12.0, float(self.face_zoom)))
-        self.num_clips = max(1, min(10, int(self.num_clips)))
+        from . import framing
+        self.cam_mark = framing.normalise_cam(self.cam_mark)
+        self.num_clips = max(1, min(MAX_CLIPS, int(self.num_clips)))
         self.content_kind = content_kinds.normalise(self.content_kind)
         self.layout_set = bool(self.layout_set)
+        self.count_from_words = bool(self.count_from_words)
+        self.auto_clips = bool(self.auto_clips) and not self.count_from_words
         self.captions = caption_styles.normalise(self.captions)
         self.caption_font = caption_styles.normalise_font(self.caption_font)
         self.caption_color = caption_styles.normalise_colour(self.caption_color)
         self.caption_text_color = caption_styles.normalise_colour(self.caption_text_color)
         self.caption_position = caption_styles.normalise_position(self.caption_position)
-        for name in ("cut_pauses", "punch_ins", "emoji", "broll", "logo"):
+        self.caption_size = caption_styles.normalise_size(self.caption_size)
+        for name in ("cut_pauses", "punch_ins", "emoji", "broll", "logo", "title_on_screen",
+                     "hook_line", "music", "sfx", "reactions", "captions_only",
+                     "action_zooms", "caption_box"):
             setattr(self, name, bool(getattr(self, name)))
+        if self.captions_only:
+            # The whole video, captioned and nothing else. Captions cannot be
+            # switched off in this mode, because then there would be nothing
+            # left to do.
+            if self.captions == caption_styles.OFF:
+                self.captions = caption_styles.DEFAULT
+            self.cut_pauses = self.punch_ins = self.emoji = self.broll = False
+            self.title_on_screen = self.hook_line = self.music = self.sfx = False
+            self.reactions = self.hook_replay = self.action_zooms = False
+            self.voice_boost = "off"
+        from . import sound
+        self.music_level = sound.normalise_level(self.music_level)
+        self.voice_boost = sound.normalise_voice_boost(self.voice_boost)
         self.edit_from_words = [f for f in (self.edit_from_words or [])
                                 if f in EDIT_FIELDS]
         self.asks = _clean_asks(self.asks)
@@ -325,7 +405,9 @@ class LayoutSpec:
         else:
             # Say the count up front: it is the number of Shorts the run hands
             # back, and the one setting people most often want to change.
-            prefix = f"{self.num_clips} clip{'s' if self.num_clips > 1 else ''} · "
+            prefix = (f"{self.num_clips} clip{'s' if self.num_clips > 1 else ''} · "
+                      if not self.auto_clips else
+                      f"clips to suit the length (1 per {AUTO_MINUTES_PER_CLIP:.0f} min) · ")
             if self.asks:
                 prefix += " + ".join(f"{a['count']} {a['want']}" for a in self.asks) + " · "
         if self.clip_seconds:
@@ -347,7 +429,9 @@ class LayoutSpec:
             face = caption_styles.FONTS.get(self.caption_font)
             bits.append(f"{self.captions} captions"
                         + (f" in {face['label']}" if face else "")
-                        + (f", {self.caption_position}" if self.caption_position != "auto" else ""))
+                        + (f", {self.caption_position}" if self.caption_position != "auto" else "")
+                        + (f", {caption_styles.SIZE_LABELS[self.caption_size].lower()}"
+                           if self.caption_size != "m" else ""))
         if self.cut_pauses:
             bits.append("pauses cut")
         if self.punch_ins:
@@ -358,15 +442,35 @@ class LayoutSpec:
             bits.append("B-roll")
         if self.logo and _has_logo():
             bits.append("your logo")
+        if self.music:
+            bits.append("music" + (f" ({self.music_level})" if self.music_level != "medium" else ""))
+        if self.action_zooms:
+            bits.append("zooms on the action" if self.layout == "center"
+                        else "zooms on the action (only on gameplay alone, not with a webcam)")
+        if self.voice_boost != "off":
+            bits.append("voice louder" if self.voice_boost == "some" else "voice much louder")
+        if self.sfx:
+            bits.append("sound effects")
+        if self.reactions:
+            bits.append("reactions from your library")
+        if self.title_on_screen:
+            bits.append("title on top")
+        elif not self.hook_line:
+            bits.append("no hook line")
+        if not self.caption_box:
+            bits.append("no box behind the text")
         return ", ".join(bits)
 
     def _describe_layout(self) -> str:
+        if self.layout == "stacked" and self.width > self.height and not self.cam_mark:
+            return f"{self.aspect_ratio} · single frame, not split (a wide clip has no room for two)"
         if self.layout == "stacked":
             pct = round(self.cam_panel_fraction * 100)
-            where = self.webcam_corner.replace("-", " ")
+            where = ("whichever corner it is in" if self.webcam_corner == AUTO_CORNER
+                     else "the " + self.webcam_corner.replace("-", " "))
             return (
                 f"{self.aspect_ratio} · webcam on top at {pct}% height "
-                f"(overlay found in the {where}) · gameplay below"
+                f"(overlay looked for in {where}) · gameplay below"
             )
         if self.layout == "facetrack":
             return f"{self.aspect_ratio} · single frame, crop follows the face"
@@ -397,11 +501,62 @@ _QUALITY_WORDS = [
 # Words that say what kind of video the source is.
 _KIND_WORDS = [
     (r"\b(?:live ?)?streams?\b|\bvods?\b|\bgameplay\b|\blet'?s ?plays?\b"
-     r"|\bplaythrough\b|\bgaming\b|\btwitch\b", content_kinds.STREAM),
+     r"|\bplaythrough\b|\bgaming\b|\btwitch\b"
+     # The same thing in the app's other languages: "mis directos", "ao vivo".
+     r"|\bdirectos?\b|\ben vivo\b|\bao vivo\b|\ben direct\b|\btransmisi[oó]n(?:es)?\b"
+     r"|\btransmiss[aã]o\b|\bстрим\w*|\bтрансляци\w*|配信|ライブ|स्ट्रीम|लाइव",
+     content_kinds.STREAM),
     (r"\bvlogs?\b|\birl\b|\bday in (?:the|my) life\b|\btravel video\b", content_kinds.VLOG),
     (r"\bpodcasts?\b|\binterviews?\b|\bdebate\b", content_kinds.PODCAST),
     (r"\btutorials?\b|\bhow[\s-]?to\b|\bexplainer\b|\blecture\b", content_kinds.TUTORIAL),
+    # Names of sports only. "fight" and "match" turn up in ordinary prompts
+    # ("the bit where they fight", "match the source quality").
+    (r"\bsports?\b|\bufc\b|\bmma\b|\bboxing\b|\bfootball\b"
+     r"|\bsoccer\b|\bbasketball\b|\bnba\b|\bnfl\b|\bcricket\b|\btennis\b|\bf1\b"
+     r"|\bwrestling\b|\bwwe\b", content_kinds.SPORTS),
 ]
+
+# The framing words, in every language the interface is offered in. The model
+# reads any language, but it is not always there to ask: the live preview
+# never calls it, and a spent quota or a dropped connection takes it away
+# mid-run. Then these were the only reader, they knew English alone, and
+# "cámara arriba" set nothing -- so a stream the detector took for a podcast
+# was framed on the face with no webcam panel at all. English had the same
+# hole one word along: "webcam on top" was read and "camera on top" was not.
+def _words(*alternatives: str) -> str:
+    return r"(?<!\w)(?:" + "|".join(alternatives) + r")(?!\w)"
+
+
+# Japanese and Hindi are matched bare: neither puts spaces where \w ends.
+_CAM = ("(?:" + _words(r"(?:web[\s-]?|face[\s-]?)?cam(?:era)?s?", r"c[aá]maras?",
+                       r"c[aâ]meras?", r"cam[ée]ras?", r"kameras?", r"камер\w*",
+                       r"веб[\s-]?к\w*")
+        + "|カメラ|कैमर[ाे]|वेबकैम)")
+_TOP = ("(?:" + _words("top", "above", "arriba", "encima", "parte superior", "em cima",
+                       "no topo", "acima", "en haut", r"au[\s-]dessus", "oben",
+                       "сверху", "наверху", "вверху", "upar", "uper")
+        + "|上|ऊपर)")
+_NEAR = r"[^.;\n]{0,40}?"
+_CAM_ON_TOP = rf"{_CAM}{_NEAR}{_TOP}|{_TOP}{_NEAR}{_CAM}"
+_NO_CAM = (_words(r"sin (?:la |mi |una )?(?:c[aá]mara|webcam|cam)",
+                  r"sem (?:a |minha |uma )?(?:c[aâ]mera|webcam|cam)",
+                  r"sans (?:la |ma |une )?(?:cam[ée]ra|webcam|cam)",
+                  r"ohne (?:die |meine |eine )?(?:kamera|webcam|cam)",
+                  r"без (?:веб[\s-]?)?камеры",
+                  r"s[oó]lo (?:el )?(?:juego|gameplay)", r"s[oó] (?:o )?(?:jogo|gameplay)",
+                  r"(?:seulement|juste) le (?:jeu|gameplay)", r"nur (?:das )?(?:spiel|gameplay)",
+                  r"только (?:игр\w+|геймплей)")
+           + "|カメラなし|カメラ無し|बिना कैमर[ाे]")
+_FOLLOW_FACE = (_words(r"(?:sigue|seguir|siga) (?:mi |la )?cara",
+                       r"(?:segue|seguir|siga) (?:o |meu )?rosto",
+                       r"(?:suis|suivre|suivez) (?:mon |le )?visage",
+                       r"(?:folge|folgen) (?:meinem |dem )?gesicht", r"gesicht (?:ver)?folgen",
+                       r"(?:следи|следить|следуй) за (?:моим )?лицом")
+                + "|顔を追|चेहरे को फॉलो")
+# "captions at the top" names the top too, and is not about the camera.
+_NOT_THE_FRAME = (r"\b(?:captions?|subtitles?|subs|titles?|text|headline)\s+"
+                  r"(?:at|on|in|to|across)\s+(?:the\s+)?top\b")
+
 
 _CORNER_WORDS = [
     (r"bottom[\s-]*left|lower[\s-]*left", "bottom-left"),
@@ -448,13 +603,22 @@ _RANGE_PATTERNS = [
 ]
 
 
+# "cut" followed by a time or a span of numbers: "cut 1:30 to 2:00",
+# "cut 90s to 150s", "cut from 90 to 120", "cut between 20 and 40 seconds".
+_CUT_SPAN = (rf"\bcut\s+(?:(?:from|between)\s+)?"
+             rf"(?:{_TS}|\d{{1,5}}\s*(?:-|–|—|to|and|until)\s*\d)")
+
+
 def _parse_time_ranges(p: str, spec: LayoutSpec) -> tuple:
     """Pull explicit clip spans out of the prompt.
 
-    Returns (remaining_text, found) — the matched spans are stripped so the
-    rest of the parser can't misread "9:16" style leftovers.
+    Returns (remaining_text, found, placed) — the matched spans are stripped
+    so the rest of the parser can't misread "9:16" style leftovers. `placed`
+    is whether any span was introduced with "from", which names a place in
+    the video rather than a length.
     """
     found = []
+    placed = False
     for pattern in _RANGE_PATTERNS:
         spans = []
         for m in re.finditer(pattern, p):
@@ -463,6 +627,7 @@ def _parse_time_ranges(p: str, spec: LayoutSpec) -> tuple:
                 continue
             found.append([a, b])
             spans.append((m.start(), m.end()))
+            placed = placed or m.group(0).lstrip().startswith("from")
         # Cut from the back. Every match's offsets were measured on the text
         # before anything was removed, so cutting front-to-back shifted each
         # later cut onto the wrong characters -- with five spans it ate
@@ -478,7 +643,34 @@ def _parse_time_ranges(p: str, spec: LayoutSpec) -> tuple:
             spec.notes.append(
                 f"exact cut → {_fmt_ts(a)} to {_fmt_ts(b)} ({b - a:.0f}s)"
             )
-    return p, bool(found)
+    return p, bool(found), placed
+
+
+def _span_is_length(spec: LayoutSpec) -> bool:
+    """Turn a lone span beside a clip count into the clip length it meant.
+
+    "5 clips of 0:30-1:00" asks for five clips half a minute to a minute
+    long. Read as an exact cut it made one clip, 0:30 to 1:00 -- the intro --
+    and skipped ranking, so a run asked for five handed back one. A count of
+    two or more with a single span cannot be exact cuts, since there would be
+    one clip; a span longer than any clip is left alone, as is one count with
+    one span ("1 clip 0:30-1:00"), which is an exact cut.
+    """
+    if spec.num_clips < 2 or len(spec.time_ranges) != 1:
+        return False
+    a, b = spec.time_ranges[0]
+    if b > 240:
+        return False
+    # "0:00-1:00" says "up to a minute"; a five-second floor is no clip.
+    lo = a if a >= 5 else max(10.0, b * 0.6)
+    lo = max(5, min(round(lo), 240))
+    hi = max(lo + 1, min(round(b), 240))
+    spec.time_ranges = []
+    spec.clip_seconds = [float(lo), float(hi)]
+    spec.notes = [n for n in spec.notes if not n.startswith("exact cut")]
+    spec.notes.append(f"clip length → {lo}-{hi}s (read as a length, since "
+                      f"{spec.num_clips} clips were asked for)")
+    return True
 
 
 def _fmt_ts(seconds: float) -> str:
@@ -490,25 +682,97 @@ def _fmt_ts(seconds: float) -> str:
 
 # Clip length, longest-reaching patterns first so "between 20 and 40 seconds"
 # is not eaten by the bare "40 seconds" rule. Each returns (min, max).
+_SECS = r"(?:s\b|secs?\b|seconds?\b)"
+_MINS = r"(?:m\b|mins?\b|minutes?\b)"
+
+# One amount of time, in any of the ways people write it: "45s", "1.5 minutes",
+# "2 min", "a minute", "half a minute", "a minute and a half", "1+ minute".
+# _amount() turns the matched text into seconds.
+_AMOUNT = (r"(?P<q>half\s+a\s+minute"
+           r"|(?:(?:a|one)\s+)?minute\s+and\s+a\s+half"
+           r"|(?:a|one|two|three|four)\s+minutes?\b"
+           rf"|\d{{1,3}}(?:\.\d+)?\s*\+?\s*(?:{_SECS}|{_MINS}))")
+_WORD_NUMBERS = {"a": 1, "one": 1, "two": 2, "three": 3, "four": 4}
+
+# "more than", but not "no more than", which is the opposite.
+_AT_LEAST = (r"(?:over|above|at\s+least|min(?:imum)?(?:\s+of)?|not\s+(?:less|shorter)\s+than"
+             r"|no\s+(?:less|shorter)\s+than|(?<!no )(?<!not )(?:more|longer)\s+than)")
+_AT_MOST = (r"(?:under|below|at\s+most|max(?:imum)?(?:\s+of)?|up\s+to|within"
+            r"|no\s+(?:more|longer)\s+than|not\s+(?:more|longer)\s+than"
+            r"|(?<!no )(?<!not )(?:less|shorter)\s+than)")
+
+
+def _amount(text: str) -> float:
+    t = re.sub(r"\s+", " ", text.lower().replace("+", " ")).strip()
+    if t.startswith("half a minute"):
+        return 30.0
+    if "and a half" in t:
+        return 90.0
+    m = re.match(r"(a|one|two|three|four) minutes?", t)
+    if m:
+        return 60.0 * _WORD_NUMBERS[m.group(1)]
+    m = re.match(r"(\d{1,3}(?:\.\d+)?)\s*([a-z]+)", t)
+    value, unit = float(m.group(1)), m.group(2)
+    return value * 60 if unit.startswith("m") else value
+
+
+def _at_least(v: float) -> tuple:
+    # Room above the floor, so the ranker can still choose where to end.
+    return v, max(v + 10, v * 1.5)
+
+
+def _at_most(v: float) -> tuple:
+    return max(10.0, v * 0.6), v
+
+
+def _about(v: float) -> tuple:
+    return v * 0.85, v * 1.15
+
+
 _LENGTH_PATTERNS = [
-    # a range: "20-40s", "between 20 and 40 seconds"
-    (r"\b(?:between\s+)?(\d{1,3})\s*(?:-|–|to|and)\s*(\d{1,3})\s*(?:s\b|secs?\b|seconds?\b)",
+    # a range: "20-40s", "30s-60s", "between 20 and 40 seconds". The unit on
+    # the first number is optional; without it, "30s-60s" read as a flat 30s.
+    (rf"\b(?:between\s+)?(\d{{1,3}})\s*{_SECS}?\s*(?:-|–|—|to|and)\s*(\d{{1,3}})\s*{_SECS}",
      lambda m: (float(m.group(1)), float(m.group(2)))),
-    # an upper bound: "under 45s", "max 40 seconds", "no longer than 60s"
-    (r"\b(?:under|below|less than|at most|max(?:imum)?|no (?:longer|more) than)\s+"
-     r"(\d{1,3})\s*(?:s\b|secs?\b|seconds?\b)",
-     lambda m: (max(10.0, float(m.group(1)) * 0.6), float(m.group(1)))),
-    # a lower bound: "at least 30 seconds", "over 30s"
-    (r"\b(?:over|above|at least|min(?:imum)?|longer than|more than)\s+"
-     r"(\d{1,3})\s*(?:s\b|secs?\b|seconds?\b)",
-     lambda m: (float(m.group(1)), float(m.group(1)) * 1.5)),
-    # about a minute
-    (r"\b(?:about|around|roughly|~)?\s*(?:a|one)\s+minute\b",
-     lambda m: (50.0, 70.0)),
-    # a flat target: "30 seconds only", "30s clips", "30 second shorts"
-    (r"\b(\d{1,3})\s*(?:s\b|secs?\b|seconds?\b)",
-     lambda m: (float(m.group(1)) * 0.85, float(m.group(1)) * 1.15)),
+    # seconds to minutes: "30sec-1min", "45 seconds to 2 minutes"
+    (rf"\b(\d{{1,3}})\s*{_SECS}\s*(?:-|–|—|to)\s*(\d)\s*{_MINS}",
+     lambda m: (float(m.group(1)), float(m.group(2)) * 60)),
+    # minutes: "1-2 minutes", "1 to 3 min"
+    (rf"\b(?:between\s+)?(\d)\s*(?:-|–|—|to|and)\s*(\d)\s*{_MINS}",
+     lambda m: (float(m.group(1)) * 60, float(m.group(2)) * 60)),
+    # a lower bound: "more than a minute", "at least 30 seconds", "over 1 min".
+    # Checked before the upper bound, so "not less than a minute" stays a floor.
+    # It was missing for minutes: "more than a minute" fell through to "about
+    # a minute", 50-70s, and a tester who asked for clips over a minute got
+    # every one of them under it.
+    (rf"\b{_AT_LEAST}\s+{_AMOUNT}", lambda m: _at_least(_amount(m.group("q")))),
+    # an upper bound: "under 45s", "up to a minute", "no more than 2 minutes"
+    (rf"\b{_AT_MOST}\s+{_AMOUNT}", lambda m: _at_most(_amount(m.group("q")))),
+    # the same, said after the amount: "1 minute+", "60s or more", "1+ min",
+    # "30 seconds or less", "a minute max"
+    (rf"\b{_AMOUNT}\s*(?:\+|plus\b|or\s+(?:more|longer)\b|and\s+(?:up|above|over)\b)",
+     lambda m: _at_least(_amount(m.group("q")))),
+    (rf"\b(?P<q>\d{{1,3}}(?:\.\d+)?\s*\+\s*(?:{_SECS}|{_MINS}))",
+     lambda m: _at_least(_amount(m.group("q")))),
+    (rf"\b{_AMOUNT}\s*(?:or\s+(?:less|shorter)\b|max(?:imum)?\b|tops\b)",
+     lambda m: _at_most(_amount(m.group("q")))),
+    # a flat target: "about a minute", "30 seconds only", "2 minute clips"
+    (rf"\b(?:about\s+|around\s+|roughly\s+|approx(?:imately|\.)?\s+|~\s*)?{_AMOUNT}",
+     lambda m: _about(_amount(m.group("q")))),
 ]
+
+
+def _about_the_source(p: str, m: "re.Match") -> bool:
+    """An amount that is about the video, not the clip: "the first 10 minutes".
+
+    Also anything past the longest clip there is. "within 10 minutes" is not
+    a clip length anyone means, and reading it as one gave 4-minute clips.
+    """
+    before = p[:m.start()].rstrip()
+    if re.search(r"\b(?:first|last|opening|final|whole|entire|full)$", before):
+        return True
+    q = m.groupdict().get("q")
+    return bool(q) and _amount(q) > 240
 
 
 def _parse_clip_length(p: str, spec: LayoutSpec) -> tuple:
@@ -520,14 +784,17 @@ def _parse_clip_length(p: str, spec: LayoutSpec) -> tuple:
     ranking skipped altogether.
 
     "cut" is this app's explicit span verb, and a prompt using it wants exact
-    spans — which bypass ranking, making a clip length meaningless. So that
-    word hands the whole phrase back to the range parser.
+    spans — which bypass ranking, making a clip length meaningless. So "cut"
+    straight before a time hands the whole phrase back to the range parser.
+    Only straight before one: "cut the boring parts" is a wish about the
+    clips, and reading any "cut" as a span request threw away the clip length
+    beside it, or turned "30s - 60s" into one exact cut at the start.
     """
-    if re.search(r"\bcut\b", p):
+    if re.search(_CUT_SPAN, p):
         return p, False
 
     for pattern, to_range in _LENGTH_PATTERNS:
-        m = re.search(pattern, p)
+        m = next((m for m in re.finditer(pattern, p) if not _about_the_source(p, m)), None)
         if not m:
             continue
         lo, hi = to_range(m)
@@ -550,11 +817,21 @@ _STYLE_WORD = "(" + "|".join(caption_styles.PRESETS) + ")"
 # pauses" would otherwise switch on the exact-span parser, and "zoom in on
 # emphasis" would tighten the webcam crop.
 _EDIT_PHRASES = [
+    # Before "no captions", which would read "no caption box" as captions off.
+    # "Black bars" alone is left out: that usually means the letterbox.
+    (rf"\b(?:no|without|remove|hide|drop|turn off) (?:the |a |any |that )?(?:(?:black|dark) )?"
+     rf"(?:(?:{_CAPTION_WORD}|text) (?:box(?:es)?|bars?|background)\b"
+     rf"|(?:box(?:es)?|bars?|background) (?:behind|around|under) (?:the |my )?(?:{_CAPTION_WORD}|text|words|hook|title)\b)"
+     r"|\b(?:no|without|remove|hide|drop) (?:the |a |any |that )?(?:black|dark) box(?:es)?\b",
+     "caption_box", False),
     (rf"\b(?:no|without|turn off|remove the|hide the)\s+{_CAPTION_WORD}\b"
      rf"|\b{_CAPTION_WORD}\s+off\b", "captions", caption_styles.OFF),
     (rf"\b{_STYLE_WORD}\s+{_CAPTION_WORD}\b", "captions", None),
     (rf"\b{_CAPTION_WORD}\s+(?:in\s+)?{_STYLE_WORD}\b", "captions", None),
     (rf"\b(?:add|with|burn in|burned in|show)\s+{_CAPTION_WORD}\b", "captions", "on"),
+    (rf"\b(small|smaller|tiny|big|bigger|large|larger|huge|giant|massive)\s+{_CAPTION_WORD}\b"
+     rf"|\b{_CAPTION_WORD}\s+(?:a bit |a lot |much )?(small|smaller|tiny|big|bigger|large|larger|huge|giant|massive)\b",
+     "caption_size", None),
     (r"\bkeep (?:the |my )?(?:pauses|silences?|ums?)\b|\bno jump ?cuts\b"
      r"|\bdon'?t cut (?:the |my )?(?:pauses|silences?)\b", "cut_pauses", False),
     (r"\b(?:cut|remove|trim|take out) (?:the |all the )?(?:pauses|silences?|dead air"
@@ -563,10 +840,46 @@ _EDIT_PHRASES = [
     (r"\bpunch[\s-]?ins?\b|\bzoom(?:s|ing)? on (?:the )?emphasis\b", "punch_ins", True),
     (r"\b(?:no|without) emojis?\b", "emoji", False),
     (r"\bemojis?\b", "emoji", True),
+    (r"\b(?:quiet|soft|low|subtle|light)\s+(?:background\s+)?music\b"
+     r"|\bmusic\s+(?:quiet|soft|low|down)\b", "music_level", "low"),
+    (r"\b(?:loud|louder|strong|big)\s+(?:background\s+)?music\b"
+     r"|\bmusic\s+(?:loud|louder|up)\b", "music_level", "high"),
+    (r"\b(?:no|without) (?:background )?(?:music|songs?|soundtrack)\b", "music", False),
+    (r"\b(?:add|with|put|play|some)\s+(?:some\s+)?(?:background\s+)?(?:music|songs?|beats?|soundtrack)\b"
+     r"|\bbackground music\b|\bmusic (?:under|behind|in the background)\b", "music", True),
+    (r"\b(?:no|without) (?:reactions?|reaction (?:images?|memes?|gifs?)|memes? from my (?:library|folder))\b",
+     "reactions", False),
+    (r"\breaction (?:images?|memes?|gifs?|pics?)\b|\bmemes? from my (?:library|folder)\b"
+     r"|\b(?:add|with|put|use) (?:some |my )?reactions?\b|\bmy reactions? (?:library|folder)\b",
+     "reactions", True),
+    (r"\b(?:no|without|don'?t) (?:zoom(?:ing|s)? (?:on|in on) )?(?:the )?action(?: zooms?)?\b"
+     r"|\bdon'?t (?:follow|track) the action\b", "action_zooms", False),
+    (r"\b(?:follow|track|chase)(?:s|ing)? (?:the )?(?:action|fight|fights|gameplay)\b"
+     r"|\bzoom(?:s|ing)? (?:in )?(?:on|to|toward|towards) (?:the )?(?:action|fights?|kills?)\b"
+     r"|\baction zooms?\b|\bdynamic camera\b", "action_zooms", True),
+    (r"\b(?:no|without|don'?t) (?:boost|lift)?\s*(?:the |my )?voice (?:boost|lift)\b",
+     "voice_boost", "off"),
+    (r"\b(?:way|much|a lot|really) (?:louder|clearer) (?:voices?|mic|vocals|speech|talking)\b"
+     r"|\b(?:voices?|mic|vocals) (?:way|much|a lot) louder\b", "voice_boost", "lots"),
+    (r"\b(?:louder|clearer|boost(?:ed)?|lift(?:ed)?|raise|turn up)\s+(?:the |my |our |their )?"
+     r"(?:voices?|mic|vocals|speech|talking)\b"
+     r"|\b(?:voices?|mic|vocals) (?:louder|up|boost(?:ed)?|over the game)\b"
+     r"|\bvoice boost\b|\bhear (?:me|us|them) over the game\b", "voice_boost", "some"),
+    (r"\b(?:no|without) (?:sound effects|sfx|meme sounds|sounds)\b", "sfx", False),
+    (r"\bsound effects?\b|\bsfx\b|\bmeme sounds?\b|\bwhoosh(?:es)?\b"
+     r"|\bvine booms?\b", "sfx", True),
     (r"\b(?:no|without) (?:b[\s-]?roll|stock footage)\b", "broll", False),
     (r"\bb[\s-]?roll\b|\bstock footage\b", "broll", True),
     (r"\b(?:no|without|hide) (?:my |the )?(?:logo|watermark)\b", "logo", False),
     (r"\b(?:add|with|put|show) (?:my |the )?(?:logo|watermark)\b", "logo", True),
+    (r"\b(?:no|without|hide|remove|drop) (?:the |a )?hook (?:line|text|title)s?\b"
+     r"|\bno hooks? on screen\b", "hook_line", False),
+    (r"\b(?:no|without|hide) (?:a |the )?titles? (?:on screen|on top|at the top)\b"
+     r"|\bno title card\b", "title_on_screen", False),
+    (r"\btitles? (?:at|on|across|in) (?:the )?(?:top|front|start|beginning)\b"
+     r"|\b(?:add|put|show|with|burn in|keep) (?:a |the )?titles?\b(?! (?:options|ideas))"
+     r"|\btitle card\b|\btitle on screen\b|\bheadline (?:at|on|across) (?:the )?top\b",
+     "title_on_screen", True),
 ]
 
 
@@ -578,6 +891,29 @@ def _parse_edit(p: str, spec: LayoutSpec) -> tuple:
             continue
         m = re.search(pattern, p)
         if not m:
+            continue
+        if name == "caption_size":
+            said = (m.group(1) or m.group(2) or "").lower()
+            value = ("s" if said in ("small", "smaller", "tiny") else
+                     "xl" if said in ("huge", "giant", "massive") else "l")
+            spec.caption_size = value
+            spec.notes.append(f"caption size → {caption_styles.SIZE_LABELS[value].lower()}")
+            found.add(name)
+            p = p[:m.start()] + " " + p[m.end():]
+            continue
+        if name == "voice_boost":
+            spec.voice_boost = value
+            spec.notes.append("voice over the game → " + {"off": "as it is", "some": "louder",
+                                                          "lots": "much louder"}[value])
+            found.add(name)
+            p = p[:m.start()] + " " + p[m.end():]
+            continue
+        if name == "music_level":
+            # A loudness for the music is a request for music.
+            spec.music_level, spec.music = value, True
+            spec.notes.append(f"music → {value}")
+            found |= {"music_level", "music"}
+            p = p[:m.start()] + " " + p[m.end():]
             continue
         if name == "captions":
             if value is None:
@@ -591,7 +927,13 @@ def _parse_edit(p: str, spec: LayoutSpec) -> tuple:
         else:
             setattr(spec, name, value)
             label = {"cut_pauses": "cut pauses and fillers", "punch_ins": "punch-ins",
-                     "emoji": "emoji", "broll": "B-roll", "logo": "your logo"}[name]
+                     "emoji": "emoji", "broll": "B-roll", "logo": "your logo",
+                     "title_on_screen": "title across the top",
+                     "music": "background music", "sfx": "sound effects",
+                     "reactions": "reactions from your library",
+                     "action_zooms": "zooms on the action",
+                     "hook_line": "hook line",
+                     "caption_box": "box behind the text"}[name]
             spec.notes.append(f"{label} → {'on' if value else 'off'}")
         found.add(name)
         p = p[:m.start()] + " " + p[m.end():]
@@ -616,18 +958,23 @@ def _parse_keywords(prompt: str, spec: LayoutSpec) -> set:
 
     # Time ranges next: they're stripped from the text so a span like
     # "1:30-2:45" can never be mistaken for an aspect ratio later.
-    p, had_ranges = _parse_time_ranges(p, spec)
+    p, had_ranges, placed = _parse_time_ranges(p, spec)
     if had_ranges:
         resolved.add("time_ranges")
 
     # Clip count first, and strip the phrase so "5 shorts" can't also be read
     # as a request for 9:16.
-    m = re.search(r"\b(\d{1,2})\s*(clips?|shorts?|videos?)\b", p)
-    if m:
-        spec.num_clips = int(m.group(1))
-        spec.notes.append(f"clip count → {spec.num_clips}")
+    m = re.search(r"\b(\d{1,3})\s*(clips?|shorts?|videos?)\b", p)
+    if m and int(m.group(1)) > 0:
+        spec.num_clips = min(MAX_CLIPS, int(m.group(1)))
+        spec.count_from_words = True
+        spec.notes.append(f"clip count → {spec.num_clips}"
+                          + (f" (the most one run makes)" if int(m.group(1)) > MAX_CLIPS else ""))
         resolved.add("num_clips")
         p = p[:m.start()] + " " + p[m.end():]
+        if had_ranges and not placed and _span_is_length(spec):
+            resolved.discard("time_ranges")
+            resolved.add("clip_seconds")
 
     # The cold open is on by default, so the only thing worth reading here is
     # someone asking for it to stop. Both directions are matched anyway: a
@@ -658,18 +1005,26 @@ def _parse_keywords(prompt: str, spec: LayoutSpec) -> set:
             break
 
     # Layout intent. Checked most-specific first.
-    if re.search(r"\bno (web)?cam\b|\bwithout (a )?(web)?cam\b|\bhide (the )?(web)?cam\b"
-                 r"|\bgameplay only\b|\bjust (the )?gameplay\b|\bno face\b", p):
+    # "no web cam", "no facecam" and "I don't have a webcam" all used to slip
+    # past this, leaving the webcam search to run on every clip of a video
+    # that had none: slow, and then a crop the person had asked not to get.
+    _cam = r"(?:web[\s-]?|face[\s-]?)?cam(?:era)?s?"
+    if re.search(rf"\bno {_cam}\b|\bwithout (?:a |the |my )?{_cam}\b"
+                 rf"|\bhide (?:the |my )?{_cam}\b|\b(?:don'?t|do not|doesn'?t) (?:have|use) (?:a |any )?{_cam}\b"
+                 rf"|\b{_cam} off\b|\bgameplay only\b|\bjust (the )?gameplay\b|\bno face\b"
+                 rf"|{_NO_CAM}", p):
         spec.layout = "center"
         spec.notes.append("layout → gameplay only, no webcam panel")
         resolved.add("layout")
     elif re.search(r"\bfollow (my |the )?face\b|\bface[\s-]*track\w*\b|\btrack (my |the )?face\b"
-                   r"|\bkeep (my |the )?face cent\w+\b|\btalking head\b", p):
+                   r"|\bkeep (my |the )?face cent\w+\b|\btalking head\b"
+                   rf"|{_FOLLOW_FACE}", p):
         spec.layout = "facetrack"
         spec.notes.append("layout → single frame, crop follows the face")
         resolved.add("layout")
     elif re.search(r"\bstack\w*\b|\b(web)?cam (on |at |to )?(the )?top\b|\btop\b.*\b(web)?cam\b"
-                   r"|\b(web)?cam above\b|\bsplit\b|\bpicture[\s-]*in[\s-]*picture\b|\bpip\b", p):
+                   r"|\b(web)?cam above\b|\bsplit\b|\bpicture[\s-]*in[\s-]*picture\b|\bpip\b", p) \
+            or re.search(_CAM_ON_TOP, re.sub(_NOT_THE_FRAME, " ", p)):
         spec.layout = "stacked"
         spec.notes.append("layout → webcam on top, gameplay below")
         resolved.add("layout")
@@ -742,16 +1097,19 @@ a choice they made somewhere else in the app.
   e.g. "2 funny shorts and 2 that ask a question" ->
   [{{"count": 2, "want": "funny moments"}}, {{"count": 2, "want": "moments that ask the viewer a question"}}].
   "want" is a short plain-English description of that kind of moment.
-- "num_clips": how many clips in total, 1-10 (the sum of "asks" when there are groups)
-- "clip_seconds": [min, max] length of each clip in seconds, between 5 and 90.
-  "30 sec" is about [25, 35]; "short ones" is about [15, 30]; "about a minute" is [50, 70]
+- "num_clips": how many clips in total, 1-100 (the sum of "asks" when there are groups)
+- "clip_seconds": [min, max] length of each clip in seconds, between 5 and 240.
+  "30 sec" is about [25, 35]; "short ones" is about [15, 30]; "about a minute" is [50, 70];
+  "more than a minute" is [60, 90] -- never below what they set as the minimum;
+  "2 minutes" is about [100, 140]
 - "content_kind": what the SOURCE video is, only if they say so:
-  "stream" | "vlog" | "podcast" | "tutorial" | "other"
+  "stream" | "vlog" | "podcast" | "tutorial" | "sports" | "other"
 - "aspect_ratio": "9:16" | "4:5" | "1:1" | "16:9"
 - "layout": "stacked" (webcam panel on top, gameplay below) | "facetrack" (one
   frame, crop follows the speaker's face) | "center" (plain centre crop, no webcam)
-- "webcam_corner": where the webcam overlay sits in the ORIGINAL footage:
-  "bottom-left" | "bottom-right" | "top-left" | "top-right"
+- "webcam_corner": where the webcam overlay sits in the ORIGINAL footage, only
+  if they say where: "bottom-left" | "bottom-right" | "top-left" | "top-right"
+  (left out, the app searches every corner)
 - "cam_panel_fraction": 0.15-0.75, how much of the height the webcam panel gets
 - "face_zoom": 2.0-12.0, crop width as a multiple of face width (lower = tighter)
 - "quality": "best" | "1080" | "720"
@@ -760,8 +1118,22 @@ a choice they made somewhere else in the app.
 - "caption_color": colour of the word being spoken, as RRGGBB
 - "caption_text_color": colour of the other caption words, as RRGGBB
 - "caption_position": "top" | "middle" | "bottom"
+- "caption_size": "s" | "m" | "l" | "xl" (small / normal / big / huge captions)
+- "caption_box": false when they want no black/dark box or bar behind the text
 - "cut_pauses", "punch_ins", "emoji", "broll": true | false
   (cut silences / zoom on emphasis / pop emoji / stock footage)
+- "music": true | false (background music from their music folder)
+- "music_level": "low" | "medium" | "high" (how loud the music is)
+- "voice_boost": "off" | "some" | "lots" (the voices made louder than the game
+  sound: "some" for louder/clearer voices, "lots" for much louder)
+- "action_zooms": true | false (zoom toward the on-screen action in gameplay:
+  "follow the action", "zoom in on the fights", a dynamic camera)
+- "sfx": true | false (sound effects, meme sounds, whooshes)
+- "reactions": true | false (a reaction image or meme from their own library on
+  each clip's big moment)
+- "title_on_screen": true when they want the clip's title shown on the video
+  (a title at the top, a title card, a headline); false when they say no title
+- "hook_line": false when they want no hook line / hook text on the video
 - "reply": ALWAYS include this. One short, friendly sentence in the language
   they wrote in, saying what you are going to make, like a chat reply:
   "4 clips: 2 funny ones and 2 that ask a question, about 30 seconds each, in 720p."
@@ -811,10 +1183,12 @@ def _ask_llm(prompt: str) -> Dict:
 
 def _clip_seconds(value) -> Optional[List[float]]:
     try:
-        lo, hi = sorted(max(5.0, min(90.0, float(v))) for v in value)
+        lo, hi = sorted(max(5.0, min(240.0, float(v))) for v in value)
     except (TypeError, ValueError):
         return None
-    return [lo, hi] if hi - lo >= 1 else [max(5.0, lo - 3), min(90.0, hi + 3)]
+    # 240, the same ceiling the keywords use. At 90, "2 minute clips" -- which
+    # the keywords did not read then -- came back as clips of a minute and a half.
+    return [lo, hi] if hi - lo >= 1 else [max(5.0, lo - 3), min(240.0, hi + 3)]
 
 
 def _parse_with_llm(prompt: str, spec: LayoutSpec, already: set) -> None:
@@ -840,6 +1214,8 @@ def _parse_with_llm(prompt: str, spec: LayoutSpec, already: set) -> None:
         setattr(spec, key, value)
         if key == "layout":
             spec.layout_set = True
+        if key == "num_clips":
+            spec.count_from_words = True
 
     said = set(spec.edit_from_words or [])
     for key in EDIT_FIELDS:
@@ -857,6 +1233,7 @@ def _parse_with_llm(prompt: str, spec: LayoutSpec, already: set) -> None:
     if asks:
         spec.asks = asks
         spec.num_clips = sum(a["count"] for a in asks)
+        spec.count_from_words = True
         spec.notes = [n for n in spec.notes
                       if not n.startswith(("clip count →", "num clips →"))]
         spec.notes.append(f"clip count → {spec.num_clips} (understood)")

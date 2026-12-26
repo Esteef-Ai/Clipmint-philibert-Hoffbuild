@@ -19,6 +19,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import threading
 import time
 import traceback
@@ -26,13 +27,13 @@ import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from shorts_generator import framing, proc, scorecard
 from shorts_generator.layout_spec import LayoutSpec
 
 from shorts_generator import user_config
-from . import notify
+from . import notify, power
 
 # Written into each job's folder so the run can be reconstructed later.
 MANIFEST_NAME = "job.json"
@@ -162,6 +163,59 @@ def rename_to_title(folder: Path, current: str, title: str) -> str:
     return dest.name
 
 
+def _inside(path: Path, root: Path) -> bool:
+    """Whether `path` is strictly inside `root` (never `root` itself)."""
+    try:
+        p = path.resolve()
+        return p != root and root in p.parents
+    except OSError:
+        return False
+
+
+def _folder_bytes(folder: Path) -> int:
+    total = 0
+    for f in folder.rglob("*"):
+        try:
+            if f.is_file():
+                total += f.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+# What yt-dlp leaves of a download it never finished: the .part file and its
+# fragments, the .ytdl resume state, and streams still waiting to be merged.
+_PARTIAL_DOWNLOAD = re.compile(r"\.(?:part(?:-Frag\d+)?|ytdl)$|\.temp\.\w+$|\.f\d+\.\w+$")
+
+
+def _delete_partial_download(downloads: Path, source: str, others: List["Job"]) -> int:
+    """Delete the unfinished download of a run stopped while it was fetching.
+
+    Found by the YouTube id every download carries in its name ("Title [id]").
+    Left alone while another run is fetching the same video, since those
+    pieces are what it is resuming from. Returns the bytes freed.
+    """
+    from shorts_generator.local.downloader import _extract_youtube_video_id
+
+    video_id = _extract_youtube_video_id(source or "")
+    if not video_id or any(
+            o.status in ("queued", "running")
+            and _extract_youtube_video_id(o.source or "") == video_id
+            for o in others):
+        return 0
+    freed = 0
+    for f in downloads.iterdir():
+        if (f.is_file() and f"[{video_id}]" in f.name
+                and _PARTIAL_DOWNLOAD.search(f.name)):
+            try:
+                size = f.stat().st_size
+                f.unlink()
+                freed += size
+            except OSError:
+                pass
+    return freed
+
+
 def _fmt_clock(seconds: float) -> str:
     total = int(round(seconds))
     h, rem = divmod(total, 3600)
@@ -217,6 +271,19 @@ CLIP_ATTEMPTS = 3
 # Retry button is still there once whatever it was has been put right.
 _PERMANENT = (
     "api_key_invalid", "api key not valid", "permission_denied", "unauthenticated",
+    # llm._final_error(): every provider tried, and the last one refused its key.
+    "refused the api key",
+    # llm._blocked_message(): a 403 -- this country, network or model is not
+    # served, and it will not be on the next attempt either.
+    "turned down the request",
+    # accel._require_picture() and _within_picture(): the source has no frames
+    # there, and it will have none on the next attempt either.
+    "with no picture", "sound but no picture", "before anyone speaks",
+    # config.require_*_key(): no key at all. Waiting won't make one appear.
+    "_api_key is not set",
+    # Ollama: a model that was never pulled, or none chosen. Ollama not
+    # answering is left retryable -- it may still be starting up.
+    "try pulling it first", "no ollama model is chosen",
     "private video", "video unavailable", "unsupported url", "is not a valid url",
     "sign in to confirm", "members-only", "join this channel",
     "local file path does not exist",
@@ -229,6 +296,38 @@ _PERMANENT = (
     "only serve this video to a signed-in account",
     "only serve this channel to a signed-in account",
 )
+
+
+def _clock(seconds: float) -> str:
+    s = int(round(seconds))
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+
+def _within_picture(source_path: str, transcript: Dict) -> Dict:
+    """The transcript, cut back to where the source's picture stops.
+
+    The transcript runs as long as the sound. When the picture stops sooner,
+    every clip ranked from after that point renders as a black screen with
+    sound (see shorts_generator/picture.py), so ranking only gets to see the
+    part that can be watched. The transcript on disk is left whole.
+    """
+    from shorts_generator.picture import picture_seconds
+
+    sound = float(transcript.get("duration") or 0)
+    seconds = picture_seconds(source_path)
+    if seconds is None or not sound or seconds >= sound - 2:
+        return transcript
+    if seconds <= 0:
+        raise RuntimeError("This file has sound but no picture, so there is nothing "
+                           "to make a Short from. Use the video file itself.")
+    kept = [s for s in transcript["segments"] if float(s["end"]) <= seconds]
+    if not kept:
+        raise RuntimeError(f"This file's picture stops at {_clock(seconds)}, before "
+                           f"anyone speaks, so there is nothing to make a Short from.")
+    print(f"[source] the picture stops at {_clock(seconds)} but the sound runs to "
+          f"{_clock(sound)} - clips come from the first {_clock(seconds)} only",
+          flush=True)
+    return {**transcript, "segments": kept, "duration": seconds}
 
 
 def _is_permanent(e: BaseException) -> bool:
@@ -246,6 +345,9 @@ class Job:
     spec: LayoutSpec
     download_format: str = "best"
     language: Optional[str] = None
+    # The language Whisper heard in the source, when `language` was "auto".
+    # The clips' captions are written in it rather than each one guessing.
+    heard_language: Optional[str] = None
     status: str = "queued"          # queued | running | done | error
     stage: str = "queued"
     progress: float = 0.0
@@ -271,7 +373,16 @@ class Job:
     finished_at: Optional[float] = None
     # "full" runs every stage; "clips" re-renders only the clips that failed.
     mode: str = "full"
+    # Someone pressed Stop. The worker unwinds at its next step and the run is
+    # left "interrupted": it can be resumed later or deleted.
+    stop_requested: bool = False
+    # Set while the video downloads behind transcription (audio first, see
+    # JobStore._execute): "transcribing" while Whisper has the bar, "waiting"
+    # once it is done and the run is only waiting on the video.
+    _download_behind: str = ""
     _version: int = 0
+    # Its place in line; see JobStore._enqueue.
+    _ticket: int = 0
 
     @property
     def out_dir(self) -> str:
@@ -351,10 +462,12 @@ class Job:
             "created_at": self.created_at,
             "status": self.status,
             "stage": self.stage,
+            "message": self.message,
             "source": self.source,
             "source_path": self.source_path,
             "download_format": self.download_format,
             "language": self.language,
+            "heard_language": self.heard_language,
             "video_meta": self.video_meta,
             "subject": self.subject,
             "spec": self.spec.to_dict(),
@@ -368,7 +481,11 @@ class JobStore:
     def __init__(self) -> None:
         self._jobs: Dict[str, Job] = {}
         self._lock = threading.Lock()
-        self._queue: "queue.Queue[str]" = queue.Queue()
+        self._queue: "queue.Queue[Tuple[str, int]]" = queue.Queue()
+        # "Shut down the computer when the clips are done", ticked under the
+        # progress bar. Kept in memory only, and used once: an app opened
+        # tomorrow must not power the PC off because of a box ticked tonight.
+        self.power_off_when_done = False
         self._worker = threading.Thread(target=self._run_forever, daemon=True)
         self._worker.start()
         self.restore()
@@ -386,11 +503,20 @@ class JobStore:
         # still leaves a run that can be carried on rather than a folder
         # nobody can explain.
         self._persist(job)
-        self._queue.put(job.id)
+        self._enqueue(job)
         depth = self._queue.qsize()
         if depth > 1:
             self._update(job, message=f"Queued — {depth - 1} job(s) ahead")
         return job
+
+    def _enqueue(self, job: Job) -> None:
+        """Put a run in line. Only its newest place counts: one that was
+        stopped while waiting leaves its old place behind, and carrying it on
+        would otherwise run it twice."""
+        with self._lock:
+            job._ticket += 1
+            ticket = job._ticket
+        self._queue.put((job.id, ticket))
 
     def get(self, job_id: str) -> Optional[Job]:
         with self._lock:
@@ -444,16 +570,28 @@ class JobStore:
         with self._lock:
             return list(self._jobs.values())
 
-    def forget_youtube(self, only_expired: bool = False) -> int:
+    def forget_youtube(self, only_expired: bool = False, channel: Optional[str] = None,
+                       legacy: bool = True) -> int:
         """Drop what YouTube handed back about uploads from every clip.
 
         YouTube's policies cap how long that may be kept, and say it goes when
         the user disconnects. `only_expired` keeps anything younger than the
         cap, for the sweep made at startup. The same goes for each clip's view
         counts (youtube_stats.py), which are kept to the same rule.
+
+        `channel`, when given, limits it to that channel's records -- the one
+        being disconnected, when there are several profiles. A record from
+        before records named their channel counts as that channel's only when
+        `legacy` says so (it is Main's, which is where they were all made).
         """
         from .youtube_stats import expired as stats_expired
         from .youtube_upload import expired
+
+        def mine(rec: Dict) -> bool:
+            if channel is None:
+                return True
+            got = rec.get("channel_id") or ""
+            return got == channel if got else legacy
 
         dropped = 0
         with self._lock:
@@ -463,12 +601,13 @@ class JobStore:
             with self._lock:
                 for c in job.clips:
                     rec = c.get("youtube")
-                    if rec and (not only_expired or expired(rec)):
+                    if rec and mine(rec) and (not only_expired or expired(rec)):
                         del c["youtube"]
                         changed = True
                         dropped += 1
                     perf = c.get("performance")
-                    if perf is not None and (not only_expired or stats_expired(perf)):
+                    if (perf is not None and mine(perf)
+                            and (not only_expired or stats_expired(perf))):
                         del c["performance"]
                         changed = True
                 if changed:
@@ -490,13 +629,14 @@ class JobStore:
             if job.status != "error":
                 raise ValueError("That run finished. Retry its failed clips instead.")
             job.mode = "full"
+            job.stop_requested = False
             job.status, job.stage, job.progress = "queued", "queued", 0.0
             job.error = None
             job.message = "Queued — trying again"
             job.clips = []
             job.log.append("--- trying again ---")
             job._version += 1
-        self._queue.put(job.id)
+        self._enqueue(job)
         return job
 
     def carry_on(self, job: Job) -> Job:
@@ -517,12 +657,124 @@ class JobStore:
                 raise ValueError("That run is too old to carry on: it does not record "
                                  "what it was made from. Start it again from the video.")
             job.mode = "full"
+            job.stop_requested = False
             job.status, job.stage, job.progress = "queued", "queued", 0.0
             job.error = None
             job.message = "Queued — carrying on where it stopped"
             job.log.append("--- carrying on after the app closed ---")
             job._version += 1
-        self._queue.put(job.id)
+        self._enqueue(job)
+        return job
+
+    def stop(self, job: Job) -> Job:
+        """End a run that is queued or going, keeping what it already made.
+
+        A queued run just never starts. A running one has its programs ended
+        now and unwinds at its next step (see _update). Either way it is left
+        "interrupted", so it can be carried on later or deleted.
+        """
+        from shorts_generator import proc
+        with self._lock:
+            if job.status not in ("queued", "running"):
+                raise ValueError("That run is not going.")
+            job.stop_requested = True
+            running = job.status == "running"
+            if not running:
+                job.status, job.message = "interrupted", "Stopped before it started"
+            job._version += 1
+        if running:
+            proc.cancel()
+        else:
+            self._persist(job)
+        return job
+
+    def delete(self, job: Job) -> Dict:
+        """Throw a whole run away: its clips, its folder, and the download.
+
+        For the run someone gave up on part way, which otherwise leaves a
+        folder of half the clips and a multi-gigabyte download to be found and
+        deleted by hand. The downloaded video goes only when no other run was
+        made from it, and only from the app's own download folder: a video the
+        user picked from their own disk is theirs, never the app's to delete.
+        """
+        with self._lock:
+            if job.status in ("queued", "running"):
+                raise ValueError("Stop that run first.")
+            others = [j for j in self._jobs.values() if j.id != job.id]
+        freed = 0
+
+        folder = Path(job.out_dir)
+        try:
+            root = user_config.shorts_dir().resolve()
+        except Exception:
+            root = None
+        # Only a folder this app made: inside the clips folder, or holding the
+        # run's own manifest. Never a path that merely happens to be recorded.
+        if folder.is_dir() and ((root and _inside(folder, root))
+                                or (folder / MANIFEST_NAME).exists()):
+            before = _folder_bytes(folder)
+            shutil.rmtree(folder, ignore_errors=True)
+            # A clip open in the player is locked on Windows and stays behind.
+            left = _folder_bytes(folder) if folder.exists() else 0
+            freed += before - left
+            if left:
+                raise ValueError("Some of that run's files are open in another program "
+                                 "(or in the player here), so they could not be deleted. "
+                                 "Close them and try again.")
+
+        src = Path(job.source_path) if job.source_path else None
+        try:
+            downloads = user_config.source_dir().resolve()
+        except Exception:
+            downloads = None
+        if (src and downloads and _inside(src, downloads)
+                and not any(o.source_path and Path(o.source_path) == src for o in others)):
+            # The video, and what was made from it beside it: the transcript,
+            # the ranking checkpoint, half-finished download pieces.
+            for f in downloads.iterdir():
+                if f.is_file() and (f == src or f.name.startswith(src.stem + ".")):
+                    try:
+                        size = f.stat().st_size
+                        f.unlink()
+                        freed += size
+                    except OSError:
+                        pass
+        elif downloads and not src:
+            # Stopped while it was still downloading, so there is no finished
+            # video to go by -- only yt-dlp's pieces of one.
+            freed += _delete_partial_download(downloads, job.source, others)
+
+        with self._lock:
+            self._jobs.pop(job.id, None)
+        return {"deleted": job.id, "freed_bytes": freed}
+
+    def rerender_clips(self, job: Job, files: List[str], why: str) -> Job:
+        """Render the named clips of a finished run again, in the background.
+
+        For a change made to the whole run after it finished -- a webcam
+        marked by hand for every clip. Each clip keeps everything that was
+        set on it, from its span to its fixed captions.
+        """
+        with self._lock:
+            if job.status in ("queued", "running"):
+                raise ValueError("That run is still going.")
+            if not job.source_path or not os.path.exists(job.source_path):
+                raise ValueError("The video those clips come from is no longer on this PC.")
+            wanted = set(files)
+            for c in job.clips:
+                if c.get("file") in wanted and c.get("start_time") is not None:
+                    c["rerender"] = True
+            n = sum(1 for c in job.clips if c.get("rerender"))
+            if not n:
+                raise ValueError("No clips to render again.")
+            job.mode = "clips"
+            job.stop_requested = False
+            job.status, job.stage, job.progress = "queued", "render", 0.0
+            job.error = None
+            job.message = f"Queued — rendering {n} clip(s) again, {why}"
+            job.log.append(f"--- rendering {n} clip(s) again, {why} ---")
+            job._version += 1
+        self._enqueue(job)
         return job
 
     def retry_clips(self, job: Job) -> Job:
@@ -539,12 +791,13 @@ class JobStore:
                                  "PC, so they can't be rendered again. Run it again from "
                                  "the start instead.")
             job.mode = "clips"
+            job.stop_requested = False
             job.status, job.stage, job.progress = "queued", "render", 0.0
             job.error = None
             job.message = f"Queued — rendering {len(failed)} clip(s) again"
             job.log.append("--- rendering the failed clips again ---")
             job._version += 1
-        self._queue.put(job.id)
+        self._enqueue(job)
         return job
 
     # --- persistence ------------------------------------------------------
@@ -662,7 +915,9 @@ class JobStore:
         # Worth restoring even with no clips yet: the download, the transcript
         # and the ranking checkpoint it already paid for are all still on
         # disk, so carrying on costs only what was left.
-        unfinished = str(manifest.get("status") or "") in ("queued", "running")
+        # "interrupted" is a run someone stopped on purpose: unfinished too.
+        status = str(manifest.get("status") or "")
+        unfinished = status in ("queued", "running", "interrupted")
         if not clips and not unfinished:
             return None
 
@@ -678,10 +933,13 @@ class JobStore:
             spec=LayoutSpec.from_dict(manifest.get("spec")),
             download_format=str(manifest.get("download_format") or "best"),
             language=manifest.get("language"),
+            heard_language=manifest.get("heard_language"),
             status="interrupted" if unfinished else "done",
             stage=str(manifest.get("stage") or "queued") if unfinished else "done",
             progress=0.0 if unfinished else 1.0,
             message=(
+                str(manifest.get("message") or "Stopped")
+                if status == "interrupted" else
                 "Interrupted — the app closed while "
                 + _STAGE_LABELS.get(str(manifest.get("stage") or ""), "working").lower()
                 if unfinished else f"{len(clips)} clip(s) ready"
@@ -700,7 +958,16 @@ class JobStore:
 
     def _update(self, job: Job, *, stage: Optional[str] = None,
                 frac: Optional[float] = None, message: Optional[str] = None) -> None:
-        """Advance a job's reported state. `frac` is progress *within* the stage."""
+        """Advance a job's reported state. `frac` is progress *within* the stage.
+
+        Also where a stopped run notices: every stage reports through here,
+        transcription and ranking included, which run in this process and so
+        have no child for proc.cancel() to end. Only on the worker thread --
+        the request threads that print into the same log must not be the ones
+        to unwind.
+        """
+        if job.stop_requested and threading.get_ident() == self._worker.ident:
+            raise proc.Cancelled("stopped")
         moved = False
         with self._lock:
             if stage:
@@ -735,6 +1002,17 @@ class JobStore:
                 # which is the number somebody watching a multi-gigabyte VOD
                 # actually wants. Without these two the bar sat at 0% through
                 # the two longest stages in the run.
+                if stage == "download" and job._download_behind:
+                    # The video is downloading behind transcription. Its lines
+                    # stay in the log, but the bar is transcription's: two
+                    # stages taking turns at it would jump back and forth. Once
+                    # transcription is done the wait is on the video, and the
+                    # message says how far along it is.
+                    pct = re.search(r"(\d{1,3}(?:\.\d+)?)\s*%", line)
+                    if job._download_behind == "waiting" and pct:
+                        self._update(job, message=f"Transcribed - waiting on the "
+                                                  f"video download {int(float(pct.group(1)))}%")
+                    break
                 if stage in ("download", "transcribe"):
                     pct = re.search(r"(\d{1,3}(?:\.\d+)?)\s*%", line)
                     if not pct:
@@ -780,9 +1058,13 @@ class JobStore:
 
     def _run_forever(self) -> None:
         while True:
-            job_id = self._queue.get()
+            job_id, ticket = self._queue.get()
             job = self.get(job_id)
-            if job is None:
+            if job is None or job.stop_requested or ticket != job._ticket:
+                # Deleted, stopped while it waited its turn, or put back in
+                # line since. Still counted as dealt with, or "shut down when
+                # done" would wait for it for ever.
+                self._queue.task_done()
                 continue
             with self._lock:
                 job.started_at = time.time()
@@ -790,12 +1072,22 @@ class JobStore:
             try:
                 self._execute(job)
             except Exception as e:
-                with self._lock:
-                    job.status = "error"
-                    job.error = str(e)
-                    job.message = f"Failed: {e}"
-                    job.log.append(traceback.format_exc())
-                    job._version += 1
+                # Whatever it surfaced as -- a stage wraps what it catches --
+                # an error after Stop was pressed is the stop, not a failure.
+                if isinstance(e, proc.Cancelled) or job.stop_requested:
+                    with self._lock:
+                        job.status = "interrupted"
+                        job.message = "Stopped. Resume it, or delete it and its files."
+                        job.log.append("--- stopped ---")
+                        job._version += 1
+                    self._persist(job)
+                else:
+                    with self._lock:
+                        job.status = "error"
+                        job.error = str(e)
+                        job.message = f"Failed: {e}"
+                        job.log.append(traceback.format_exc())
+                        job._version += 1
             finally:
                 with self._lock:
                     job.finished_at = time.time()
@@ -805,6 +1097,33 @@ class JobStore:
                 proc.clear()
                 self._announce(job)
                 self._queue.task_done()
+                self._power_off_if_asked(job)
+
+    def _power_off_if_asked(self, job: Job) -> None:
+        """Shut the computer down after the last queued run, if that was asked.
+
+        A run that failed counts as over: nobody is there to read the error
+        until morning, and it waits in the library either way. A run that was
+        stopped does not -- somebody pressed Stop, so somebody is at the PC.
+        """
+        try:
+            with self._lock:
+                status = job.status
+                if not self.power_off_when_done or status not in ("done", "error"):
+                    return
+                if self._queue.unfinished_tasks:
+                    return          # another run is waiting its turn
+                self.power_off_when_done = False
+            why = ("ClipMint finished your clips" if status == "done"
+                   else "ClipMint's run ended without finishing")
+            if power.shut_down_soon(f"{why}. Shutting down as you asked - "
+                                    f"open ClipMint and press Keep it on to cancel."):
+                with self._lock:
+                    job.log.append(f"[power] shutting down in {power.GRACE_SECONDS}s, "
+                                   f"as asked")
+                    job._version += 1
+        except Exception as e:  # noqa: BLE001 - the run itself is finished
+            print(f"[power] skipped ({e.__class__.__name__}: {e})", flush=True)
 
     def _announce(self, job: Job) -> None:
         """Raise a desktop notification for a run that has just ended.
@@ -851,7 +1170,8 @@ class JobStore:
             try:
                 return fn(*args, **kwargs)
             except Exception as e:
-                if attempt == STAGE_ATTEMPTS or _is_permanent(e):
+                if (isinstance(e, proc.Cancelled) or attempt == STAGE_ATTEMPTS
+                        or _is_permanent(e)):
                     raise
                 wait = 5 * 3 ** (attempt - 1)
                 why = (str(e).strip().splitlines() or [e.__class__.__name__])[0][:160]
@@ -870,7 +1190,8 @@ class JobStore:
         from shorts_generator.local.llm import call_local_llm
         from shorts_generator.render import render_highlights
 
-        extra = {"language": job.language, "kind": job_kind(job), "llm_fn": call_local_llm}
+        extra = {"language": caption_language(job), "kind": job_kind(job),
+                 "llm_fn": call_local_llm}
         shorts = render_highlights(source_path, top, job.spec, out_dir=job.out_dir, **extra)
         for attempt in range(2, CLIP_ATTEMPTS + 1):
             failed = [i for i, s in enumerate(shorts) if not s.get("clip_url")]
@@ -896,11 +1217,16 @@ class JobStore:
             job.status = "running"
             job._version += 1
             failed = [(k, dict(c)) for k, c in enumerate(job.clips)
-                      if not c.get("url") and c.get("start_time") is not None]
+                      if (not c.get("url") or c.get("rerender"))
+                      and c.get("start_time") is not None]
         self._update(job, stage="render", frac=0.0, message=_STAGE_LABELS["render"])
 
+        # Everything set on a clip by hand rides along, so rendering it again
+        # changes only what the run changed.
         keys = ("title", "start_time", "end_time", "score", "hook_sentence", "first_line",
-                "virality_reason", "hook_peak", "seo", "scene", "frame", "caption_y")
+                "virality_reason", "hook_peak", "seo", "scene", "frame", "caption_y",
+                "cam_mark", "heard_words", "caption_words", "overlay_text", "overlay_mode",
+                "music_track", "reaction", "text_layers", "zooms")
         sink = _JobStdout(self, job)
         with contextlib.redirect_stdout(sink):
             shorts = self._render(job, job.source_path,
@@ -909,6 +1235,13 @@ class JobStore:
         fixed = 0
         for (k, old), s in zip(failed, shorts):
             path = s.get("clip_url")
+            if path and old.get("url") and old.get("file"):
+                # Rendered again over a clip that was fine: the old file goes,
+                # so the new one can take its name.
+                stale = Path(job.out_dir) / os.path.basename(old["file"])
+                if stale.name != os.path.basename(path):
+                    with contextlib.suppress(OSError):
+                        stale.unlink()
             if path:
                 name = rename_to_title(Path(job.out_dir), os.path.basename(path),
                                        (old.get("seo") or {}).get("title")
@@ -917,14 +1250,18 @@ class JobStore:
                            "error": None,
                            "hook_replay_seconds": s.get("hook_replay_seconds"),
                            "edit": s.get("edit"),
+                           "music_track": s.get("music_track"),
+                           "reaction": s.get("reaction"),
                            "heard_words": s.get("heard_words"),
                            "framing": framing.summary(s.get("layout")),
                            "duration": clip_length(s)}
                 fixed += 1
             else:
                 updates = {"error": s.get("error")}
+            updates["rerender"] = None
             with self._lock:
                 job.clips[k].update(updates)
+                job.clips[k].pop("rerender", None)
 
         ok = sum(1 for c in job.clips if c.get("url"))
         left = len(failed) - fixed
@@ -944,16 +1281,19 @@ class JobStore:
             return
 
         from shorts_generator.boundaries import report as report_cuts
-        from shorts_generator.highlights import get_highlights, pick, pool
+        from shorts_generator.highlights import brief_asks, get_highlights, pick, pool
         from shorts_generator.hook_open import budget as hook_budget
         from shorts_generator.judge import judge as judge_clips, pool_size as judge_pool
         from shorts_generator.local.llm import call_vision_llm, vision_images_per_request
         from shorts_generator.seo import clip_words
         from shorts_generator.local.downloader import (
-            download_youtube_local, fetch_video_meta,
+            download_youtube_local, fetch_audio_first, fetch_video_meta,
         )
         from shorts_generator.local.llm import call_local_llm, reset_fallback
-        from shorts_generator.local.transcriber import transcribe_local
+        from shorts_generator.local.transcriber import (
+            adopt_transcript, drop_audio_first, remember_language, same_sound,
+            transcribe_local,
+        )
         from shorts_generator.render import render_highlights
         from shorts_generator.seo import attach_seo, detect_subject
         from shorts_generator.signals import analyse_audio
@@ -978,14 +1318,54 @@ class JobStore:
 
         sink = _JobStdout(self, job)
         with contextlib.redirect_stdout(sink):
-            source_path = self._attempt(
-                "the download", download_youtube_local,
-                job.source, fmt=job.download_format,
-                out_dir=str(user_config.source_dir()),
-            )
-            with self._lock:
-                job.source_path = source_path
-                job._version += 1
+            # Sound first, when there is a video to fetch and a transcript to
+            # make from it: the audio is a few percent of the bytes, so Whisper
+            # starts within a minute instead of after the whole download, and
+            # the video finishes downloading behind it. Measured on a 105-minute
+            # video: 87 MB of sound in 5 seconds against 11.5 minutes for the
+            # 2.3 GB video. If it cannot be done, the run downloads as before.
+            early = None
+            # Neither an exact cut nor captions-only transcribes the audio
+            # ahead of the video, so there is nothing for it to save.
+            if not job.spec.time_ranges and not job.spec.captions_only:
+                try:
+                    early = fetch_audio_first(job.source, fmt=job.download_format,
+                                              out_dir=str(user_config.source_dir()))
+                except proc.Cancelled:
+                    raise
+                except Exception as e:  # noqa: BLE001 - an optimisation, never the run
+                    why = (str(e).strip().splitlines() or [e.__class__.__name__])[0][:160]
+                    print(f"[download/local] could not fetch the sound on its own ({why}) "
+                          f"- downloading the video first", flush=True)
+                    early = None
+
+            source_path = None
+            video: Dict = {}
+            downloading = None
+            if early:
+                def get_video() -> None:
+                    try:
+                        video["path"] = self._attempt(
+                            "the download", download_youtube_local,
+                            job.source, fmt=job.download_format,
+                            out_dir=str(user_config.source_dir()))
+                    except BaseException as e:  # noqa: BLE001 - handed to the run
+                        video["error"] = e
+                with self._lock:
+                    job._download_behind = "transcribing"
+                    job._version += 1
+                downloading = threading.Thread(target=get_video, name="video-download",
+                                               daemon=True)
+                downloading.start()
+            else:
+                source_path = self._attempt(
+                    "the download", download_youtube_local,
+                    job.source, fmt=job.download_format,
+                    out_dir=str(user_config.source_dir()),
+                )
+                with self._lock:
+                    job.source_path = source_path
+                    job._version += 1
 
             # What the video is *about*, straight from its own listing. The
             # transcript says what was said; this says who said it and where,
@@ -999,19 +1379,36 @@ class JobStore:
 
             # Explicit spans: the user already told us what to cut, so there is
             # nothing to transcribe and nothing to rank. Straight to rendering.
-            if job.spec.time_ranges:
-                print(f"[render] {len(job.spec.time_ranges)} exact cut(s) requested — "
-                      "skipping transcription and ranking", flush=True)
+            # Captions only is the same path with the whole video as the one
+            # span: the render reads the words itself, and nothing is cut.
+            spans = list(job.spec.time_ranges or [])
+            if not spans and job.spec.captions_only:
+                from shorts_generator.autoedit import _probe
+                length = _probe(source_path)[0]
+                if length <= 0:
+                    raise RuntimeError("Could not read how long this video is, so the "
+                                       "captions cannot be laid out.")
+                spans = [(0.0, length)]
+            if spans:
+                if job.spec.captions_only:
+                    print("[render] captions only — the whole video, nothing cut, "
+                          "no ranking", flush=True)
+                else:
+                    print(f"[render] {len(spans)} exact cut(s) requested — "
+                          "skipping transcription and ranking", flush=True)
                 top = [
                     {
-                        "title": f"Clip {i} · {_fmt_clock(a)}–{_fmt_clock(b)}",
+                        "title": ("Captioned video" if job.spec.captions_only
+                                  else f"Clip {i} · {_fmt_clock(a)}–{_fmt_clock(b)}"),
                         "start_time": a,
                         "end_time": b,
                         "score": None,
                         "hook_sentence": "",
-                        "virality_reason": "Exact span you asked for",
+                        "virality_reason": ("Whole video, captions only"
+                                            if job.spec.captions_only
+                                            else "Exact span you asked for"),
                     }
-                    for i, (a, b) in enumerate(job.spec.time_ranges, 1)
+                    for i, (a, b) in enumerate(spans, 1)
                 ]
                 all_highlights = list(top)
                 subject = detect_subject(job.video_meta, None, job.source, call_local_llm)
@@ -1035,9 +1432,12 @@ class JobStore:
             # waiting for it in line would add them to every run.
             from shorts_generator import chat as chat_replay
             fetched: Dict = {}
+            # Cached beside the video, so with the video still downloading it
+            # is named after the file the download is about to write.
+            chat_for = source_path or early["planned"]
             fetching = threading.Thread(
                 target=lambda: fetched.update(
-                    track=chat_replay.load(source_path, job.source)),
+                    track=chat_replay.load(chat_for, job.source)),
                 name="chat-replay", daemon=True)
             fetching.start()
 
@@ -1046,13 +1446,80 @@ class JobStore:
             # other value pins it, so a stream in one language cannot drift
             # into another halfway through.
             spoken = (job.language or "").strip().lower()
-            transcript = self._attempt(
-                "transcription", transcribe_local,
-                source_path, language=None if spoken in ("", "auto") else spoken)
+            heard_as = None if spoken in ("", "auto") else spoken
+            if early:
+                try:
+                    transcript = self._attempt(
+                        "transcription", transcribe_local, early["audio"], language=heard_as)
+                finally:
+                    with self._lock:
+                        job._download_behind = "waiting"
+                        job._version += 1
+                    if downloading.is_alive():
+                        self._update(job, message="Transcribed - waiting on the video download")
+                    while downloading.is_alive():
+                        downloading.join(0.5)
+                        self._update(job)   # where a Stop pressed meanwhile is noticed
+                    with self._lock:
+                        job._download_behind = ""
+                        job._version += 1
+                if "error" in video:
+                    raise video["error"]
+                source_path = video["path"]
+                with self._lock:
+                    job.source_path = source_path
+                    job._version += 1
+                # The transcript stands for the video only if the video's sound
+                # is, sample for sample, what was transcribed. Otherwise it is
+                # transcribed again from the video, exactly as before.
+                if same_sound(early["audio"], source_path):
+                    transcript = adopt_transcript(early["audio"], source_path, transcript)
+                else:
+                    print("[transcribe/local] the downloaded video's sound differs from "
+                          "the sound fetched first - transcribing the video itself",
+                          flush=True)
+                    drop_audio_first(early["audio"])
+                    transcript = self._attempt(
+                        "transcription", transcribe_local, source_path, language=heard_as)
+                if os.path.splitext(chat_for)[0] != os.path.splitext(source_path)[0]:
+                    # The download came out under another name than planned (the
+                    # title changed in between): read the chat against the real one.
+                    fetching.join()
+                    fetching = threading.Thread(
+                        target=lambda: fetched.update(
+                            track=chat_replay.load(source_path, job.source)),
+                        name="chat-replay", daemon=True)
+                    fetching.start()
+            else:
+                transcript = self._attempt(
+                    "transcription", transcribe_local, source_path, language=heard_as)
+                if not transcript.get("language") and transcript["segments"]:
+                    # An imported .srt, which says nothing about the language.
+                    from shorts_generator.words import hear_language
+                    transcript["language"] = hear_language(source_path,
+                                                           transcript["segments"])
+                    remember_language(source_path, transcript["language"])
             if not transcript["segments"]:
                 raise RuntimeError(
                     "No speech found in this video — nothing to build clips from."
                 )
+            transcript = _within_picture(source_path, transcript)
+            if transcript.get("language") and transcript["language"] != spoken:
+                with self._lock:
+                    job.heard_language = transcript["language"]
+                    job._version += 1
+                if spoken in ("", "auto"):
+                    print(f"[transcribe] heard {transcript['language']} - captions "
+                          f"will be written in it", flush=True)
+            if job.spec.auto_clips:
+                from shorts_generator.layout_spec import clips_for_length
+                length = float(transcript.get("duration") or 0)
+                with self._lock:
+                    job.spec.num_clips = clips_for_length(length)
+                    job._version += 1
+                print(f"[rank] {length / 60:.0f} minutes of video - aiming for "
+                      f"{job.spec.num_clips} clip(s), one per "
+                      f"{int(length / 60 / max(1, job.spec.num_clips)) or 1} min", flush=True)
 
             self._update(job, stage="rank", message=_STAGE_LABELS["rank"])
             # What the transcript cannot say. Measured once for the whole
@@ -1083,6 +1550,11 @@ class JobStore:
             # way transcript reuse already does: point at the same source and
             # the work you already paid for is still there.
             checkpoint = Path(source_path).with_suffix(".highlights.json")
+            # What was asked for, as the groups pick() fills first. A single
+            # brief is a group of its own, so the signals and the judge can
+            # reorder the moments that fit it, but never put a loud one that
+            # does not fit ahead of them.
+            asks = brief_asks(job.spec.brief, job.spec.asks, job.spec.num_clips)
             # Checkpointed per chunk, so a retry here re-asks only for the
             # chunks that never came back.
             result = self._attempt("ranking", get_highlights,
@@ -1098,7 +1570,7 @@ class JobStore:
                                     source_path=source_path,
                                     chat=chat,
                                     tuning=tuning,
-                                    asks=job.spec.asks)
+                                    asks=asks)
             all_highlights = result.get("highlights", [])
             content = result.get("content") or {}
             if not all_highlights:
@@ -1109,7 +1581,7 @@ class JobStore:
             # that can see, as a stranger scrolling past would meet them, and
             # re-ranked on that -- see shorts_generator/judge.py.
             self._update(job, frac=0.5, message="Watching the best moments like a stranger would")
-            looked = pool(all_highlights, judge_pool(job.spec.num_clips), job.spec.asks)
+            looked = pool(all_highlights, judge_pool(job.spec.num_clips), asks)
             try:
                 judge_clips(looked, source_path, call_vision_llm,
                             lambda h: clip_words(h, transcript),
@@ -1122,7 +1594,7 @@ class JobStore:
             # order the user sees is the order worth posting in.
             # A mixed request ("2 funny, 2 that ask a question") fills each
             # group from its own moments first -- see highlights.pick.
-            top = pick(all_highlights, job.spec.num_clips, job.spec.asks)
+            top = pick(all_highlights, job.spec.num_clips, asks)
             print(f"[rank] {len(top)} clip(s) chosen, best first: "
                   + ", ".join(str(h.get("score", "?")) for h in top), flush=True)
             # Every cut, with what moved it. A run's framing decisions are
@@ -1234,6 +1706,9 @@ class JobStore:
                 # What the edit did to it: captions, cuts, punch-ins, emoji,
                 # B-roll. See shorts_generator/autoedit.py.
                 "edit": s.get("edit"),
+                "music_track": s.get("music_track"),
+                # The reaction from the library it got, or "" if taken off.
+                "reaction": s.get("reaction"),
                 # What was heard, word by word, so the captions can be
                 # corrected and burned again without listening twice.
                 "heard_words": s.get("heard_words"),
@@ -1263,6 +1738,20 @@ class JobStore:
         # Record the run next to its clips, so it is still here next launch.
         if ok:
             self._persist(job)
+
+
+def caption_language(job: Job) -> Optional[str]:
+    """The language the clips' captions are heard in.
+
+    The one the user pinned, or else the one Whisper heard across the whole
+    source. Never None when either is known: a clip left to auto-detect from
+    its own half-minute of audio guesses from game music and sound effects,
+    and a Spanish stream came back with clips captioned in Portuguese.
+    """
+    pinned = (job.language or "").strip().lower()
+    if pinned and pinned != "auto":
+        return pinned
+    return job.heard_language or None
 
 
 def job_kind(job: Job) -> str:

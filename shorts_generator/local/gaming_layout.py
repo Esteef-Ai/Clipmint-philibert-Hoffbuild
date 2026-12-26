@@ -40,6 +40,7 @@ is handed to the face-following renderer instead of being split in two.
 
 Rendering is a single ffmpeg pass — no per-frame Python.
 """
+import json
 import os
 import statistics
 from typing import Dict, List, Optional, Tuple
@@ -86,13 +87,28 @@ BORDER_INSET = 3
 
 
 def _probe_dimensions(source_path: str) -> Tuple[int, int]:
+    """Width and height of the first video stream, as ffmpeg will decode it.
+
+    Read as JSON, not CSV. A file with a timecode track (DaVinci Resolve
+    exports usually carry one) puts the video in a stream group too, so CSV printed the
+    size twice and "1920x1080\\n\\n1920x1080" split into a height of
+    "1080\\n\\n1920". JSON keeps the two apart. A phone recording held upright is stored landscape with a
+    90-degree rotation tag; ffmpeg turns it on decode, so the size swaps too,
+    or every crop is computed for a frame the filters never see.
+    """
     out = proc.run_checked(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", source_path],
+         "-show_entries", "stream=width,height:stream_side_data=rotation",
+         "-of", "json", source_path],
         what="ffprobe (source dimensions)", capture_stdout=True,
-    ).stdout.strip()
-    w, h = out.split("x")[:2]
-    return int(w), int(h)
+    ).stdout
+    stream = json.loads(out)["streams"][0]
+    w, h = int(stream["width"]), int(stream["height"])
+    rotation = next((sd["rotation"] for sd in stream.get("side_data_list", [])
+                     if "rotation" in sd), 0)
+    if round(float(rotation)) % 180 == 90:
+        w, h = h, w
+    return w, h
 
 
 def _probe_duration(source_path: str) -> float:
@@ -141,6 +157,39 @@ def _sample_times(start: float, end: float, duration: float) -> Tuple[List[float
 def _faces(img) -> List[Tuple[float, float, float]]:
     """(centre x, centre y, width) of every face in an analysis frame."""
     return [(cx, cy, fw) for cx, cy, fw, _ in face_detect(img, min_fraction=0.02)]
+
+
+# "auto" means nobody said where the overlay is, so every corner is searched.
+# Streamers put the webcam wherever the game's own interface leaves room, and
+# a bottom-left default missed every overlay that was anywhere else.
+AUTO = "auto"
+CORNERS = ("bottom-left", "bottom-right", "top-left", "top-right")
+
+
+def _quadrant(cx: float, cy: float, w: int, h: int) -> str:
+    """The corner a point is nearest to."""
+    return ("top" if cy < h / 2 else "bottom") + "-" + ("left" if cx < w / 2 else "right")
+
+
+def _best_corner_cluster(faces, w: int, h: int) -> Tuple[List, str]:
+    """The streamer's face cluster from whichever corner it recurs in most.
+
+    Ties go to the cluster furthest from the middle of the frame: the corners
+    overlap, so a face near the centre lands in all four, and an overlay is the
+    one pushed out towards an edge.
+    """
+    best, best_key, best_corner = [], (0, 0.0), CORNERS[0]
+    for corner in CORNERS:
+        cluster = _recurring_face([f for f in faces if _in_corner(f[0], f[1], w, h, corner)])
+        if not cluster:
+            continue
+        cx = statistics.median(f[0] for f in cluster)
+        cy = statistics.median(f[1] for f in cluster)
+        off_centre = abs(cx - w / 2) / w + abs(cy - h / 2) / h
+        key = (len(cluster), off_centre)
+        if key > best_key:
+            best, best_key, best_corner = cluster, key, _quadrant(cx, cy, w, h)
+    return best, best_corner
 
 
 def _in_corner(cx: float, cy: float, w: int, h: int, corner: str) -> bool:
@@ -258,10 +307,13 @@ def _overlay_bounds(frames, cx: float, cy: float, fw: float) -> Dict[str, Option
 
 
 def locate_webcam(source_path: str, start: float, end: float,
-                  corner: str = "bottom-left",
+                  corner: str = AUTO,
                   face_context_multiple: float = FACE_CONTEXT_MULTIPLE,
                   panel_aspect: float = 4 / 3) -> Optional[Dict]:
     """Find the webcam overlay and a crop of it, framed on the streamer.
+
+    `corner` is where the user said the overlay is, or AUTO to search all
+    four; the result's "corner" says where it was actually found.
 
     Returns None when no face recurs anywhere near the corner, and
     {"full_frame": True, ...} when the recurring face is too large to be an
@@ -290,7 +342,11 @@ def locate_webcam(source_path: str, start: float, end: float,
         return {"full_frame": True, "detections": len(big),
                 "face_w": int(statistics.median(f[2] for f in big) * to_src)}
 
-    cluster = _recurring_face([f for f in faces if _in_corner(f[0], f[1], an_w, an_h, corner)])
+    if corner in CORNERS:
+        cluster = _recurring_face([f for f in faces if _in_corner(f[0], f[1], an_w, an_h, corner)])
+        found_in = corner
+    else:
+        cluster, found_in = _best_corner_cluster(faces, an_w, an_h)
     if len(cluster) < 2:
         return None
     cx = statistics.median(f[0] for f in cluster)
@@ -315,7 +371,8 @@ def locate_webcam(source_path: str, start: float, end: float,
     if crop_w < fw * 1.2:
         # The borders closed in tighter than a face -- they are not the
         # overlay. Frame on the face alone rather than crop into the head.
-        crop_w, crop_h = want_w, want_w / panel_aspect
+        crop_w = min(want_w, float(an_w), an_h * panel_aspect)
+        crop_h = crop_w / panel_aspect
         left, top, right, bottom = 0.0, 0.0, float(an_w), float(an_h)
     x = min(max(left, cx - crop_w / 2), right - crop_w)
     y = min(max(top, cy - crop_h * FACE_VERTICAL_ANCHOR), bottom - crop_h)
@@ -332,6 +389,7 @@ def locate_webcam(source_path: str, start: float, end: float,
         "detections": len(cluster),
         "samples": len(frames),
         "borders": found,
+        "corner": found_in,
         "full_frame": False,
     }
 
@@ -343,25 +401,37 @@ def render_stacked_clip(
     out_path: str,
     out_w: int = 1080,
     out_h: int = 1920,
-    corner: str = "bottom-left",
+    corner: str = AUTO,
     cam_panel_fraction: float = CAM_PANEL_FRACTION,
     face_context_multiple: float = FACE_CONTEXT_MULTIPLE,
     log_label: str = "",
     frame: Optional[Dict] = None,
+    cam_mark: Optional[Dict] = None,
 ) -> Dict:
     """Cut [start, end] and render it as webcam-over-gameplay in one ffmpeg pass.
 
     `frame` is where someone put the gameplay window by hand (see framing.py):
     the webcam panel is still found automatically, and only the part of the
     game shown under it moves.
+
+    `cam_mark` is a webcam rectangle someone marked by hand
+    (framing.normalise_cam). It replaces the search entirely: the search
+    looks for a recurring face, and the clips it gets wrong are the ones
+    where the face it finds is not the streamer's.
     """
     src_w, src_h = _probe_dimensions(source_path)
     cam_h = int(out_h * cam_panel_fraction)
     cam_h -= cam_h % 2
     game_h = out_h - cam_h
-    cam = locate_webcam(source_path, start, end, corner=corner,
-                        face_context_multiple=face_context_multiple,
-                        panel_aspect=out_w / cam_h)
+    mark = framing.normalise_cam(cam_mark)
+    if mark:
+        cam = framing.cam_crop(mark, src_w, src_h, out_w / cam_h)
+    elif not framing.can_split(src_w, src_h, out_w, out_h):
+        cam = {"full_frame": True, "unsplit": True}
+    else:
+        cam = locate_webcam(source_path, start, end, corner=corner,
+                            face_context_multiple=face_context_multiple,
+                            panel_aspect=out_w / cam_h)
 
     # Said here, before the encode, rather than after it. Whether the webcam
     # was found decides which of the layouts below gets rendered, and that
@@ -369,7 +439,12 @@ def render_stacked_clip(
     # on the way out it vanishes precisely when it matters, leaving a log whose
     # plan line promises a stacked layout above a command that centre-crops.
     if log_label:
-        if cam and cam.get("full_frame"):
+        if cam and cam.get("marked"):
+            said = f"{cam['w']}x{cam['h']} at ({cam['x']},{cam['y']}), where it was marked by hand"
+        elif cam and cam.get("unsplit"):
+            said = (f"not looked for: a {src_w}x{src_h} source at {out_w}x{out_h} is "
+                    f"kept as one picture, not split")
+        elif cam and cam.get("full_frame"):
             said = "fills the frame - following the face instead of stacking"
         elif cam:
             said = (f"{cam['w']}x{cam['h']} at ({cam['x']},{cam['y']}) from "
@@ -390,18 +465,26 @@ def render_stacked_clip(
     game_crop_w, game_crop_h = framing.gameplay_window(src_w, src_h, out_w, out_h,
                                                        cam_panel_fraction)
     game_x = (src_w - game_crop_w) // 2
-    if cam and corner.endswith("left"):
+    side = (cam or {}).get("corner") or corner
+    if cam and side.endswith("left"):
         game_x = max(game_x, min(cam["x"] + cam["w"], src_w - game_crop_w))
-    game_x -= game_x % 2
+    elif cam and side.endswith("right"):
+        game_x = min(game_x, max(0, cam["x"] - game_crop_w))
+    # Only a source narrower than the panel leaves room to move up or down.
+    game_y = (src_h - game_crop_h) // 2
+    if cam and side.startswith("top"):
+        game_y = max(game_y, min(cam["y"] + cam["h"], src_h - game_crop_h))
+    elif cam and side.startswith("bottom"):
+        game_y = min(game_y, max(0, cam["y"] - game_crop_h))
     if cam:
-        game_x, _ = framing.place(frame, src_w, src_h, game_crop_w, game_crop_h,
-                                  (game_x, 0))
+        game_x, game_y = framing.place(frame, src_w, src_h, game_crop_w, game_crop_h,
+                                       (game_x, game_y))
 
     if cam:
         filt = (
             f"[0:v]crop={cam['w']}:{cam['h']}:{cam['x']}:{cam['y']},"
             f"scale={out_w}:{cam_h}:flags=lanczos,setsar=1[cam];"
-            f"[0:v]crop={game_crop_w}:{game_crop_h}:{game_x}:0,"
+            f"[0:v]crop={game_crop_w}:{game_crop_h}:{game_x}:{game_y},"
             f"scale={out_w}:{game_h}:flags=lanczos,setsar=1[game];"
             f"[cam][game]vstack=inputs=2[v]"
         )
@@ -433,20 +516,24 @@ def render_stacked_clip(
                 "y": framing.fraction(fb_y, src_h, fb_h)}
     return {"cam": cam, "game_x": game_x, "cam_panel_h": cam_h,
             "panel": framing.GAMEPLAY, "manual": manual,
-            "x": framing.fraction(game_x, src_w, game_crop_w)}
+            "x": framing.fraction(game_x, src_w, game_crop_w),
+            "y": framing.fraction(game_y, src_h, game_crop_h)}
 
 
 def render_stacked_highlights(
     source_path: str,
     highlights: List[Dict],
     out_dir: Optional[str] = None,
-    corner: str = "bottom-left",
+    corner: str = AUTO,
     out_w: int = 1080,
     out_h: int = 1920,
     cam_panel_fraction: float = CAM_PANEL_FRACTION,
     face_context_multiple: float = FACE_CONTEXT_MULTIPLE,
     name_prefix: str = "short",
+    cam_mark: Optional[Dict] = None,
 ) -> List[Dict]:
+    """`cam_mark` is the run's webcam, marked by hand; a clip's own mark
+    (its "cam_mark") wins over it."""
     out_dir = out_dir or LOCAL_OUTPUT_DIR
     os.makedirs(out_dir, exist_ok=True)
     results: List[Dict] = []
@@ -461,6 +548,7 @@ def render_stacked_highlights(
                 face_context_multiple=face_context_multiple,
                 log_label=f"[stack] {i}",
                 frame=h.get("frame"),
+                cam_mark=h.get("cam_mark") or cam_mark,
             )
             results.append({**h, "clip_url": out_path, "layout": info})
         except Exception as e:

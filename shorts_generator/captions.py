@@ -43,6 +43,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 # How long the hook line stays up, and how long it may run before it is cut.
 HOOK_SECONDS = 2.6
 HOOK_CHARS = 60
+# A title kept up the whole clip may run longer: two lines at the top.
+TITLE_CHARS = 90
 
 from .bundled import asset_dir
 
@@ -134,6 +136,13 @@ _METRICS = {"Montserrat-ExtraBold.ttf": {"width": (11.12, 9.31), "cap": 0.47, "e
 # Where the captions sit, when not left to the layout. Top stays below the
 # hook line; bottom is the layout's own low place, clear of the apps' UI.
 POSITIONS = ("auto", "top", "middle", "bottom")
+
+# How big the words are, over the style's own size. Asked for by testers who
+# found Bold too big over a busy game and Clean too small on a phone. The
+# style's line is shortened to match, so bigger words wrap onto fewer per
+# line rather than running off the sides.
+SIZES: Dict[str, float] = {"s": 0.8, "m": 1.0, "l": 1.2, "xl": 1.4}
+SIZE_LABELS = {"s": "Small", "m": "Medium", "l": "Large", "xl": "Huge"}
 _TOP, _MIDDLE = 0.27, 0.5
 
 # Colours offered for the spoken word and for the rest of the line. Any
@@ -210,6 +219,14 @@ def normalise_position(value: Optional[str]) -> str:
     return v if v in POSITIONS else "auto"
 
 
+def normalise_size(value: Optional[str]) -> str:
+    """One of SIZES, "m" (the style's own) when unset or unknown."""
+    v = str(value or "").strip().lower()
+    v = {"small": "s", "medium": "m", "normal": "m", "large": "l", "big": "l",
+         "huge": "xl", "extra large": "xl", "xxl": "xl"}.get(v, v)
+    return v if v in SIZES else "m"
+
+
 def caption_y(layout: str, aspect_ratio: str, cam_panel_fraction: float,
               position: str = "auto") -> float:
     """Where the middle of the caption goes, as a fraction of frame height."""
@@ -228,8 +245,12 @@ def caption_y(layout: str, aspect_ratio: str, cam_panel_fraction: float,
     return 0.70
 
 
-def look(style: str, font: str = "", colour: str = "", text_colour: str = "") -> Dict:
+def look(style: str, font: str = "", colour: str = "", text_colour: str = "",
+         size: str = "m", box: bool = True) -> Dict:
     """A style's preset with the face and colours someone chose put over it.
+
+    `box` off takes the dark box off a boxed style and outlines its letters
+    instead, the way the other styles stay readable over a bright picture.
 
     A swapped face is sized by fit(). Dark text gets a light edge, and
     on the boxed style a light box, so it never sits black on black.
@@ -249,6 +270,18 @@ def look(style: str, font: str = "", colour: str = "", text_colour: str = "") ->
     if _dark(preset["primary"]):
         preset["edge"] = "FFFFFF"
         preset["box_colour"] = "F2F2F2"
+    if preset["box"] and not box:
+        # On the boxed style "outline" is the box's padding, not a letter edge.
+        preset.update(box=False, outline=0.0075, shadow=0.003)
+    scale = SIZES[normalise_size(size)]
+    if scale != 1.0:
+        for k in ("size", "outline", "shadow"):
+            preset[k] = round(preset[k] * scale, 4)
+        # The same width of line at the new size: fewer letters fit across.
+        preset["chars"] = max(8, int(round(preset["chars"] / scale)))
+        if scale > 1.0:
+            preset["words"] = max(1, min(preset["words"],
+                                         int(round(preset["words"] / scale + 0.25))))
     return preset
 
 
@@ -293,6 +326,52 @@ def _clean(word: str, preset: Dict) -> str:
     return text
 
 
+# Hebrew, Arabic (with Syriac, Thaana and the presentation forms), and the
+# punctuation those scripts put at a word's end.
+_RTL = re.compile(r"[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]")
+_LTR = re.compile(r"[A-Za-z\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF]")
+_TRAILING_MARKS = re.compile(r"([.!?,;:\u061F\u060C\u061B\u06D4\u2026]+)$")
+
+
+def _rtl_line(chunk: List[Dict]) -> bool:
+    """Whether a caption line reads right to left: more of its letters do."""
+    text = "".join(w["text"] for w in chunk)
+    return len(_RTL.findall(text)) > len(_LTR.findall(text))
+
+
+def _visual_order(chunk: List[Dict]) -> List[int]:
+    """The order to lay a right-to-left line's words out in, left to right.
+
+    Each word is its own run of text in the script (the lit word needs its own
+    colour), and libass orders the runs left to right whatever the script --
+    so Arabic captions came out back to front. The runs are put in reverse
+    here instead. A stretch of non-RTL words ("GTA 6") keeps its own order
+    inside the line, as it would on the page.
+    """
+    groups: List[List[int]] = []
+    last_rtl = None
+    for i, w in enumerate(chunk):
+        rtl = bool(_RTL.search(w["text"]))
+        if rtl or last_rtl is not False:
+            groups.append([i])
+        else:
+            groups[-1].append(i)
+        last_rtl = rtl
+    return [i for g in reversed(groups) for i in g]
+
+
+def _rtl_word(text: str) -> str:
+    """An RTL word's closing marks moved to where they show on its left.
+
+    Each word is laid out on its own, left to right, so "!" after Arabic would
+    sit on the word's right -- its start, not its end.
+    """
+    m = _TRAILING_MARKS.search(text)
+    if not m or m.start() == 0:
+        return text
+    return m.group(1) + text[:m.start()]
+
+
 def _joiner(words: List[Dict]) -> str:
     sample = "".join(str(w.get("word", "")) for w in words[:40])
     if not sample:
@@ -320,7 +399,7 @@ def chunk_words(words: List[Dict], max_words: int, max_chars: int,
                 cur, width = [], 0
         cur.append(w)
         width += (len(joiner) if len(cur) > 1 else 0) + len(text)
-        if re.search(r"[.!?,;:]$", str(w.get("word", ""))):
+        if _TRAILING_MARKS.search(str(w.get("word", ""))):
             chunks.append(cur)
             cur, width = [], 0
     if cur:
@@ -341,10 +420,123 @@ def _ass_colour(hex_rgb: str, alpha: int = 0) -> str:
     return f"&H{alpha:02X}{b}{g}{r}".upper()
 
 
+# --- text of your own -------------------------------------------------------
+#
+# Words someone puts on a clip that are not the captions or the title: a
+# Twitch name along the bottom, a line of meme text, a note (issue #43). Each
+# one is a box of its own with a place, a size, a face, a colour and the
+# seconds it is up, drawn in the same pass as the captions.
+
+LAYERS_MAX = 8
+LAYER_CHARS = 90
+# Fractions of the frame's shorter side, like the caption styles.
+LAYER_SIZES = {"s": 0.042, "m": 0.06, "l": 0.085, "xl": 0.12}
+LAYER_FONT = "montserrat"
+
+
+def _layer_number(value, low: float, high: float, default: float) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    if v != v:  # NaN
+        return default
+    return max(low, min(high, v))
+
+
+def normalise_layers(layers) -> List[Dict]:
+    """The text boxes worth drawing, cleaned up. [] for anything unusable.
+
+    `x` and `y` are the centre of the box as fractions of the frame, `start`
+    and `end` seconds on the clip's edited timeline, and `end` None for "until
+    the clip ends".
+    """
+    out: List[Dict] = []
+    if not isinstance(layers, list):
+        return out
+    for raw in layers:
+        if not isinstance(raw, dict):
+            continue
+        text = re.sub(r"\s+", " ", str(raw.get("text") or "")).strip()[:LAYER_CHARS]
+        if not text:
+            continue
+        size = str(raw.get("size") or "m").strip().lower()
+        font = normalise_font(raw.get("font")) or LAYER_FONT
+        start = _layer_number(raw.get("start"), 0.0, 36000.0, 0.0)
+        end = raw.get("end")
+        end = None if end in (None, "") else _layer_number(end, 0.0, 36000.0, 0.0)
+        if end is not None and end - start < 0.1:
+            end = None if end <= 0 else start + 0.1
+        out.append({
+            "text": text,
+            "x": round(_layer_number(raw.get("x"), 0.05, 0.95, 0.5), 4),
+            "y": round(_layer_number(raw.get("y"), 0.03, 0.97, 0.9), 4),
+            "size": size if size in LAYER_SIZES else "m",
+            "font": font,
+            "color": normalise_colour(raw.get("color")) or "FFFFFF",
+            "start": round(start, 2),
+            "end": None if end is None else round(end, 2),
+        })
+        if len(out) >= LAYERS_MAX:
+            break
+    return out
+
+
+def _layer_safe(text: str) -> str:
+    """Text libass will draw as typed, not read as its own override codes."""
+    return text.replace("\\", "/").replace("{", "(").replace("}", ")")
+
+
+def layer_events(layers: List[Dict], width: int, height: int, length: float) -> List[str]:
+    """ASS events for normalise_layers() output, in the "Txt" style."""
+    base = min(width, height)
+    events: List[str] = []
+    for layer in layers:
+        start = float(layer["start"])
+        end = length if layer.get("end") is None else min(float(layer["end"]), length)
+        if end - start < 0.1:
+            continue
+        face = FONTS.get(layer["font"]) or FONTS[LAYER_FONT]
+        size = max(12, int(round(base * LAYER_SIZES[layer["size"]])))
+        x = int(round(width * float(layer["x"])))
+        y = int(round(height * float(layer["y"])))
+        colour = layer["color"]
+        edge = "FFFFFF" if _dark(colour) else "000000"
+        bord = round(size * 0.09, 1)
+        # A box near a side grows away from it, not off the frame.
+        fx = float(layer["x"])
+        align = 4 if fx < 0.34 else 6 if fx > 0.66 else 5
+        tags = (f"\\an{align}\\pos({x},{y})\\fn{face['font']}\\fs{size}"
+                f"\\1c{_ass_colour(colour)}\\3c{_ass_colour(edge)}"
+                f"\\bord{bord}\\shad{round(size * 0.04, 1)}\\fad(120,120)")
+        events.append(f"Dialogue: 2,{_ass_time(start)},{_ass_time(end)},Txt,,0,0,0,,"
+                      f"{{{tags}}}{_layer_safe(layer['text'])}")
+    return events
+
+
+def copy_layer_fonts(layers: List[Dict], dest_dir: Path) -> bool:
+    """Put every face the text boxes use where libass will look."""
+    copied = False
+    for key in {layer["font"] for layer in layers}:
+        face = FONTS.get(key)
+        if not face:
+            continue
+        src = font_file(DEFAULT, key)
+        if src is None:
+            continue
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dest_dir / src.name)
+        copied = True
+    return copied
+
+
 def build_ass(words: List[Dict], style: str, width: int, height: int,
               y_frac: float, hook: str = "",
               hook_windows: Sequence[Tuple[float, float]] = (),
-              font: str = "", colour: str = "", text_colour: str = "") -> str:
+              font: str = "", colour: str = "", text_colour: str = "",
+              hook_chars: int = HOOK_CHARS, size: str = "m",
+              layers: Sequence[Dict] = (), length: float = 0.0,
+              box: bool = True) -> str:
     """An ASS script that captions `words` in `style`. "" when there is nothing
     to say.
 
@@ -356,16 +548,20 @@ def build_ass(words: List[Dict], style: str, width: int, height: int,
     `font`, `colour` and `text_colour` swap the style's face, the spoken
     word's colour and the rest of the line's -- see look().
     """
-    preset = look(style, font, colour, text_colour)
+    preset = look(style, font, colour, text_colour, size, box)
     if not preset:
         return ""
 
     words = [dict(w, text=_clean(w.get("word", ""), preset)) for w in words or []]
     words = [w for w in words if w["text"]]
     hook = re.sub(r"\s+", " ", (hook or "").replace("{", "(").replace("}", ")")
-                  .replace("\\", "/")).strip()[:HOOK_CHARS]
+                  .replace("\\", "/")).strip()
+    if len(hook) > hook_chars:
+        # On a word, not through one.
+        hook = hook[:hook_chars].rsplit(" ", 1)[0].rstrip(" ,;:-|")
     windows = [(a, b) for a, b in hook_windows if b - a > 0.2] if hook else []
-    if not words and not windows:
+    extra = layer_events(list(layers), width, height, length) if layers else []
+    if not words and not windows and not extra:
         return ""
 
     base = min(width, height)
@@ -398,20 +594,29 @@ def build_ass(words: List[Dict], style: str, width: int, height: int,
             nxt = float(chunks[n + 1][0]["start"])
             chunk_end = nxt if nxt - float(chunk[-1]["end"]) < _JOIN_GAP else min(chunk_end, nxt)
 
+        rtl = _rtl_line(chunk)
+        order = _visual_order(chunk) if rtl else list(range(len(chunk)))
         for k, w in enumerate(chunk):
             start = float(w["start"]) if k else float(chunk[0]["start"])
             end = float(chunk[k + 1]["start"]) if k + 1 < len(chunk) else chunk_end
             if end - start < 0.02:
                 continue
             parts = []
-            for j, other in enumerate(chunk):
+            for j in order:
+                other = chunk[j]
+                text = _rtl_word(other["text"]) if rtl and _RTL.search(other["text"]) \
+                    else other["text"]
                 if j == k:
                     lit = f"\\1c{active}"
                     if preset["pop"]:
                         lit += "\\t(0,70,\\fscx116\\fscy116)\\t(70,150,\\fscx108\\fscy108)"
-                    parts.append(f"{{{lit}}}{other['text']}{{\\1c{primary}\\fscx100\\fscy100}}")
+                    parts.append(f"{{{lit}}}{text}{{\\1c{primary}\\fscx100\\fscy100}}")
+                elif rtl:
+                    # Its own run too, so libass cannot reorder words inside it
+                    # on top of the order set here.
+                    parts.append(f"{{\\1c{primary}}}{text}")
                 else:
-                    parts.append(other["text"])
+                    parts.append(text)
             lead = f"{{{pos}" + ("\\fad(60,0)" if k == 0 else "") + "}"
             events.append(
                 f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Cap,,0,0,0,,"
@@ -427,8 +632,14 @@ def build_ass(words: List[Dict], style: str, width: int, height: int,
             f"{{\\fad(80,200)}}{hook}"
         )
 
+    events.extend(extra)
     if not events:
         return ""
+
+    # With the box off, the hook line gets a letter edge like the captions'.
+    hook_look = (f"3,{round(hook_size * 0.32, 1)},0" if box
+                 else f"1,{round(hook_size * 0.14, 1)},{round(hook_size * 0.05, 1)}")
+    hook_edge = _ass_colour("141414", 0x30) if box else _ass_colour("000000")
 
     header = (
         "[Script Info]\n"
@@ -448,9 +659,12 @@ def build_ass(words: List[Dict], style: str, width: int, height: int,
         f"{edge if not preset['box'] else back},{back},0,0,0,0,100,100,"
         f"{preset['spacing']},0,{border_style},{outline},{shadow},5,{margin},{margin},0,1\n"
         f"Style: Hook,{preset['font']},{hook_size},{_ass_colour('FFFFFF')},"
-        f"{_ass_colour('FFFFFF')},{_ass_colour('141414', 0x30)},{_ass_colour('141414', 0x30)},"
-        f"0,0,0,0,100,100,0,0,3,{round(hook_size * 0.32, 1)},0,8,{margin},{margin},"
+        f"{_ass_colour('FFFFFF')},{hook_edge},{hook_edge},"
+        f"0,0,0,0,100,100,0,0,{hook_look},8,{margin},{margin},"
         f"{int(round(height * 0.06))},1\n"
+        f"Style: Txt,Montserrat Black,{max(12, int(round(base * 0.06)))},"
+        f"{_ass_colour('FFFFFF')},{_ass_colour('FFFFFF')},{_ass_colour('000000')},"
+        f"{_ass_colour('000000', 0x80)},0,0,0,0,100,100,0,0,1,2,1,5,0,0,0,1\n"
         "\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
@@ -462,6 +676,37 @@ def build_ass(words: List[Dict], style: str, width: int, height: int,
 
 def _key(word: str) -> str:
     return re.sub(r"[^\w']+", "", str(word or "").lower())
+
+
+# How far into the clip speech is compared with the hook line. Longer than the
+# line is up for, because the sentence it repeats can still be going.
+_REPEAT_WITHIN = HOOK_SECONDS + 3.0
+
+
+def repeats(line: str, said: str) -> bool:
+    """Is `line` just the words of `said`? Punctuation and case don't count.
+
+    Most of its words, in order, is enough: a model copying the opening line
+    often tidies a word or two on the way.
+    """
+    a = [k for k in map(_key, (line or "").split()) if k]
+    b = [k for k in map(_key, (said or "").split()) if k]
+    if not a or not b:
+        return False
+    if len(a) < 3:
+        # One or two words prove little unless they are the whole of both.
+        # Languages written without spaces land here as one long "word".
+        whole = "".join(a)
+        return a == b or (len(whole) >= 6 and not whole.isascii() and whole in "".join(b))
+    same = sum(m.size for m in
+               difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
+    return same / len(a) >= 0.75
+
+
+def repeats_opening(line: str, words: List[Dict]) -> bool:
+    """Would a hook line show the same words as the captions under it?"""
+    early = [w for w in words or [] if float(w.get("start") or 0.0) < _REPEAT_WITHIN]
+    return repeats(line, plain_text(early)) if early else False
 
 
 def plain_text(words: List[Dict]) -> str:

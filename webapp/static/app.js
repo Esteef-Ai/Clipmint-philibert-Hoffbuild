@@ -84,7 +84,7 @@ function fmtSize(b) {
 let toastTimer = null;
 function toast(msg, bad) {
   const t = $("toast");
-  t.textContent = msg;
+  t.textContent = window.I18N ? I18N.t(String(msg ?? "")) : msg;
   t.classList.toggle("bad", !!bad);
   t.classList.add("on");
   clearTimeout(toastTimer);
@@ -94,8 +94,26 @@ function toast(msg, bad) {
 async function api(url, opts) {
   const r = await fetch(url, opts);
   const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.detail || `Request failed (${r.status})`);
+  if (!r.ok) {
+    const err = new Error(d.detail || `Request failed (${r.status})`);
+    err.status = r.status;     // so a caller can act on what kind of no it was
+    throw err;
+  }
   return d;
+}
+
+// The server answers 428 when a run needs an API key and none is set (see
+// NO_KEY_STATUS in server.py). Instead of an error by the source box, take the
+// user to the box where the key goes.
+const NO_KEY = 428;
+
+function needKey() {
+  $("setup").classList.remove("hidden");
+  $("setMsg").innerHTML =
+    `<div class="err">Add a free API key first. Picking the best moments needs one, ` +
+    `so without it the run would stop after the download.</div>`;
+  $("setup").scrollIntoView({ behavior: "smooth", block: "center" });
+  $("setKey").focus({ preventScroll: true });
 }
 
 function json(method, payload) {
@@ -238,6 +256,35 @@ $("cYes").onclick = () => { const f = confirmFn; closeAsk(); if (f) f(); };
 
 // ---------------------------------------------------------------- settings
 
+// The anonymous launch count (shorts_generator/ping.py). Asked once, never
+// before setup is done and never on top of another card. Nothing is shown at
+// all until a receiving address is set, so an unconfigured build asks nothing.
+async function checkCount() {
+  try {
+    const s = await api("/api/ping");
+    $("pingRow").hidden = !s.live;
+    $("pingToggle").checked = !!s.allowed;
+    if (!s.live || s.asked) return;
+    if (!$("feedback").classList.contains("hidden") || body.classList.contains("welcome-on")) return;
+    if (!$("countCard").classList.contains("hidden")) return;
+    $("countCard").classList.remove("hidden");
+    body.classList.add("confirm-on");
+    $("countYes").focus();
+  } catch (_) { /* a missing answer just means no question this time */ }
+}
+
+async function answerCount(allow) {
+  $("countCard").classList.add("hidden");
+  body.classList.remove("confirm-on");
+  $("pingToggle").checked = allow;
+  try {
+    await api("/api/ping", json("POST", { allow }));
+  } catch (_) { /* the next launch asks again */ }
+}
+$("countYes").onclick = () => answerCount(true);
+$("countNo").onclick = () => answerCount(false);
+$("pingToggle").onchange = () => answerCount($("pingToggle").checked);
+
 async function checkSetup() {
   try {
     const d = await api("/api/settings");
@@ -245,16 +292,30 @@ async function checkSetup() {
     if (d.provider) {
       $("setProvider").value = d.provider;
       $("setProvider2").value = d.provider;
+      keyLinkFor(d.provider);
+      keyField2For(d.provider);
+    }
+    // The address and model of a custom provider are shown back, so Settings
+    // says what is in use. The key never is.
+    if (d.provider === "custom") {
+      $("setBase2").value = d.custom_base_url || "";
+      $("setCustomModel2").value = d.model || "";
     }
     keysOnFile = d.keys || {};
+    if (d.has_key) checkCount();
     pexelsReady = !!keysOnFile.pexels;
+    pixabayReady = !!keysOnFile.pixabay;
     drawPexels();
     providerPinned = !!d.provider_pinned;
     drawModels(d);
     if (d.daily_limits) $("capOpenai").value = d.daily_limits.openai || "";
     drawSwitcher(d.provider);
+    // Ollama has no key to report; where its server is says more.
+    const keyRow = d.provider === "ollama"
+      ? `<div><span>Server</span><b>${esc(d.ollama_host || "this computer")}</b></div>`
+      : `<div><span>Key</span><b>${d.has_key ? "set — from " + esc(d.source) : "not set"}</b></div>`;
     $("setInfo").innerHTML = `
-      <div><span>Key</span><b>${d.provider === "philibert" ? "not needed" : d.has_key ? "set — from " + esc(d.source) : "not set"}</b></div>
+      ${keyRow}
       <div><span>Model</span><b>${esc(d.model || "—")}</b></div>
       <div><span>ffmpeg</span><b>${d.ffmpeg ? "found" : "missing"}</b></div>`;
     if (!d.ffmpeg) {
@@ -263,6 +324,136 @@ async function checkSetup() {
     }
   } catch (_) { /* an offline settings check is not worth blocking startup */ }
 }
+
+// ---------------------------------------------------------------- chunking
+
+async function loadChunking() {
+  try {
+    const d = await api("/api/chunking");
+    $("chunkMin").value = d.minutes;
+    $("chunkOv").value = d.overlap;
+    $("chunkMin").disabled = $("chunkOv").disabled = $("chunkSave").disabled = !!d.pinned;
+    if (d.pinned) {
+      $("chunkHint").textContent = "Set by the CHUNK_MINUTES / CHUNK_OVERLAP_SECONDS environment variables, which outrank this.";
+    }
+  } catch (_) { /* settings still work without it */ }
+}
+
+$("chunkSave").onclick = async () => {
+  $("chunkMsg").innerHTML = "";
+  try {
+    await api("/api/chunking", json("POST", {
+      minutes: parseInt($("chunkMin").value, 10),
+      overlap: parseInt($("chunkOv").value, 10),
+    }));
+    await loadChunking();
+    toast("Saved — applies to the next run.");
+  } catch (e) {
+    $("chunkMsg").innerHTML = `<div class="err">${esc(e.message)}</div>`;
+  }
+};
+loadChunking();
+
+// ---------------------------------------------------------------- profiles
+//
+// One app, several channels. The server decides which profile is active; the
+// page only mirrors it, and reloads on a switch so every panel -- the YouTube
+// sign-in, the logo, the edit choices -- is read again for the new channel.
+
+let profState = { profiles: [], active: "main" };
+
+async function loadProfiles() {
+  try {
+    profState = await api("/api/profiles");
+  } catch (_) { return; }
+  if (profState.active !== PROFILE_ID
+      && sessionStorage.getItem("clipmint.followed") !== profState.active) {
+    // Switched somewhere else (or in an older page): follow the server, once
+    // -- storage that will not keep the value must not mean reloading forever.
+    sessionStorage.setItem("clipmint.followed", profState.active);
+    localStorage.setItem("clipmint.profile", profState.active);
+    location.reload();
+    return;
+  }
+  const sel = $("profSel");
+  sel.innerHTML = profState.profiles.map((p) =>
+    `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
+  sel.value = profState.active;
+  $("profDel").classList.toggle("hidden", profState.active === "main");
+  // The profile on, in the masthead, once there is a choice of them: which
+  // channel a clip is about to go to should not take a trip to Settings.
+  const on = profState.profiles.find((p) => p.id === profState.active) || {};
+  $("profChipName").textContent = on.name || "";
+  $("profChip").classList.toggle("hidden", profState.profiles.length < 2);
+}
+
+$("profChip").onclick = () => {
+  openDrawer();
+  $("profSel").scrollIntoView({ block: "nearest" });
+  $("profSel").focus();
+};
+
+function profileDone(state, msg) {
+  localStorage.setItem("clipmint.profile", state.active);
+  toast(msg);
+  setTimeout(() => location.reload(), 500);
+}
+
+$("profSel").onchange = async () => {
+  const id = $("profSel").value;
+  $("profMsg").innerHTML = "";
+  try {
+    const d = await api(`/api/profiles/${encodeURIComponent(id)}/switch`, json("POST", {}));
+    const p = d.profiles.find((x) => x.id === d.active) || {};
+    profileDone(d, `Switched to ${p.name || "that profile"}.`);
+  } catch (e) {
+    $("profSel").value = profState.active;
+    $("profMsg").innerHTML = `<div class="err">${esc(e.message)}</div>`;
+  }
+};
+
+$("profAdd").onclick = async () => {
+  const name = $("profName").value.trim();
+  $("profMsg").innerHTML = "";
+  if (!name) { $("profMsg").innerHTML = `<div class="err">Give it a name first.</div>`; return; }
+  try {
+    const d = await api("/api/profiles", json("POST", { name }));
+    profileDone(d, `Made ${name}. Connect its channel and add its logo below.`);
+  } catch (e) {
+    $("profMsg").innerHTML = `<div class="err">${esc(e.message)}</div>`;
+  }
+};
+
+$("profRename").onclick = async () => {
+  const name = $("profName").value.trim();
+  $("profMsg").innerHTML = "";
+  if (!name) { $("profMsg").innerHTML = `<div class="err">Type the new name in the box first.</div>`; return; }
+  try {
+    profState = await api(`/api/profiles/${encodeURIComponent(profState.active)}`,
+                          json("PUT", { name }));
+    $("profName").value = "";
+    await loadProfiles();
+    toast("Renamed.");
+  } catch (e) {
+    $("profMsg").innerHTML = `<div class="err">${esc(e.message)}</div>`;
+  }
+};
+
+$("profDel").onclick = () => {
+  const p = profState.profiles.find((x) => x.id === profState.active) || {};
+  ask(`Remove ${p.name || "this profile"}?`,
+      "Its YouTube sign-in is withdrawn and its logo deleted. Your clips stay. The app goes back to Main.",
+      async () => {
+        try {
+          const d = await api(`/api/profiles/${encodeURIComponent(profState.active)}`,
+                              { method: "DELETE" });
+          localStorage.removeItem(`clipmint.edit.${profState.active}`);
+          profileDone(d, "Removed.");
+        } catch (e) {
+          $("profMsg").innerHTML = `<div class="err">${esc(e.message)}</div>`;
+        }
+      });
+};
 
 // ---------------------------------------------------------------- processor
 
@@ -315,46 +506,111 @@ function drawModels(d) {
   // Groq gets a picker too. Its models differ by size rather than by daily
   // allowance, so they carry a written note instead of a number — hiding the
   // control entirely, as this used to, left no way to choose one at all.
-  const groq = d.provider === "groq";
-  const local = d.provider === "philibert";
-  const models = (local ? d.philibert_models : groq ? d.groq_models : d.gemini_models) || [];
-  if (!["gemini", "groq", "philibert"].includes(d.provider) || !models.length) {
+  // OpenRouter's are written notes too, and it also takes any model ID typed
+  // in, since its catalogue is hundreds long and changes every month.
+  // Claude's notes are prices: it has no free allowance to show a number for.
+  // Ollama's are whatever has been pulled on this computer, with their size.
+  const noted = ["groq", "openrouter", "anthropic", "ollama"].includes(d.provider);
+  const models = { gemini: d.gemini_models, groq: d.groq_models,
+                   openrouter: d.openrouter_models,
+                   anthropic: d.anthropic_models,
+                   ollama: d.ollama_models }[d.provider] || [];
+  drawSpares(d);
+  $("modelOtherFld").hidden = d.provider !== "openrouter" || !!d.model_pinned;
+  if (!models.length) {
     fld.hidden = true;
-    hint.textContent = local ? "Can't reach Philibert's models. Is Philibert or Ollama running?" : "";
+    // An empty Ollama list means the server is not answering, which is worth
+    // saying: otherwise the next run is where they find out.
+    // The server sends null for "not answering" and [] for "nothing pulled".
+    hint.textContent = d.provider !== "ollama" ? ""
+      : d.ollama_models === null
+        ? "Philibert isn't answering, so its models can't be listed. Open Philibert, "
+          + "then reopen Settings."
+        : "Philibert has no models yet. Install qwen3:8b from its model list.";
     return;
   }
 
   fld.hidden = false;
+  $("modelLabel").textContent = I18N.t({
+    gemini: "Gemini model — free requests per day differ a lot",
+    groq: "Groq model",
+    openrouter: "OpenRouter model",
+    anthropic: "Claude model. Prices are per million tokens",
+    ollama: "Philibert model, installed on this computer",
+  }[d.provider]);
   // A model we have no confirmed number for says so, rather than showing a
   // guess with the same confidence as a checked one.
   sel.innerHTML = models.map((m) => {
-    const note = groq || local ? m.note
-                      : (m.daily_free ? `${m.daily_free}/day free` : "limit unknown");
+    const note = noted ? m.note
+                       : (m.daily_free ? `${m.daily_free}/day free` : "limit unknown");
     return `<option value="${esc(m.value)}">${esc(m.value)} — ${esc(note)}</option>`;
   }).join("");
   if (models.some((m) => m.value === d.model)) sel.value = d.model;
   else sel.insertAdjacentHTML("afterbegin",
-    `<option value="${esc(d.model)}" selected>${esc(d.model)} — limit unknown</option>`);
+    `<option value="${esc(d.model)}" selected>${esc(d.model)} — ${noted ? "your choice" : "limit unknown"}</option>`);
 
   if (d.model_pinned) {
     sel.disabled = true;
-    hint.textContent = `${local ? "PHILIBERT_MODEL" : groq ? "GROQ_MODEL" : "GEMINI_MODEL"} in your `
+    hint.textContent = `${d.provider.toUpperCase()}_MODEL in your `
       + "environment is deciding this one.";
     return;
   }
   sel.disabled = false;
-  hint.textContent = local
-    ? "Runs on your own graphics card. Nothing is sent to the cloud, and a bigger "
-      + "model usually picks better clips but takes longer."
-    : groq
-    ? "Groq's free tier is the same for every model here — 30 a minute, 1000 a "
+  hint.textContent = {
+    groq: "Groq's free tier is the same for every model here — 30 a minute, 1000 a "
       + "day, 8k tokens a minute — so this is a straight quality-for-speed "
-      + "trade, not an allowance one."
-    : "This list comes from your key, so retired models can't appear. "
+      + "trade, not an allowance one.",
+    openrouter: "Models ending in :free cost nothing, with a daily cap set by OpenRouter. "
+      + "Any other model is billed to your OpenRouter credit.",
+    anthropic: "Claude has no free tier: every request is billed to your Anthropic "
+      + "account. A long video costs roughly one request per 20 minutes, plus two.",
+    ollama: "Runs on this computer: free, offline, nothing uploaded. A model that fits "
+      + "an 8 GB GPU picks clips less well than the cloud ones and takes longer. One "
+      + "that can see frames also checks each clip's opening shot.",
+  }[d.provider] || ("This list comes from your key, so retired models can't appear. "
       + "Daily limits are the published free-tier numbers where known — the app "
-      + "trusts a real quota error over them.";
+      + "trusts a real quota error over them.");
   sel.onchange = () => saveModel(sel.value, d.provider);
 }
+
+$("modelOtherSave").onclick = () => {
+  const model = $("modelOther").value.trim();
+  if (!model) return;
+  $("modelOther").value = "";
+  saveModel(model, "openrouter");
+};
+
+// Spare Gemini keys. Never shown back -- only how many there are -- so saving
+// replaces the list, and an empty box with Save removes them.
+function drawSpares(d) {
+  const box = $("sparesBox");
+  box.hidden = d.provider !== "gemini" || !keysOnFile.gemini;
+  if (box.hidden) return;
+  const n = d.gemini_spare_keys || 0;
+  $("sparesKeys").disabled = $("sparesSave").disabled = !!d.gemini_spares_pinned;
+  $("sparesHint").textContent = d.gemini_spares_pinned
+    ? "GEMINI_EXTRA_KEYS in your environment is deciding these."
+    : n ? `${n} spare key${n === 1 ? "" : "s"} saved. Saving replaces them; save an empty box to remove them.`
+        : "Each Google project gets its own free daily allowance, so a key from a second project is a second day's worth of runs.";
+}
+
+$("sparesSave").onclick = async () => {
+  const msg = $("sparesMsg"), btn = $("sparesSave");
+  msg.innerHTML = "";
+  btn.disabled = true;
+  try {
+    const r = await api("/api/settings/gemini-spares",
+                        json("POST", { keys: $("sparesKeys").value }));
+    $("sparesKeys").value = "";
+    await checkSetup();
+    toast(r.spares ? `${r.spares} spare key${r.spares === 1 ? "" : "s"} saved.`
+                   : "Spare keys removed.");
+  } catch (e) {
+    msg.innerHTML = `<div class="err">${esc(e.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+  }
+};
 
 async function saveModel(model, provider) {
   const hint = $("modelHint");
@@ -379,11 +635,18 @@ async function saveModel(model, provider) {
 let keysOnFile = {};
 let providerPinned = false;
 
+const PROVIDER_NAMES = { gemini: "Gemini", groq: "Groq", openrouter: "OpenRouter",
+                         openai: "OpenAI", anthropic: "Claude", ollama: "Philibert",
+                         custom: "Custom" };
+
 function drawSwitcher(active) {
-  const other = active === "gemini" ? "openai" : "gemini";
-  const label = other === "gemini" ? "Gemini" : "OpenAI";
+  // The first other provider that already has a key, in the order the
+  // fallback ladder tries them.
+  const other = ["gemini", "groq", "openrouter", "ollama", "custom", "openai", "anthropic"]
+    .find((p) => p !== active && keysOnFile[p]);
+  const label = PROVIDER_NAMES[other] || "";
   const el = $("switcher");
-  if (!keysOnFile[other]) { el.hidden = true; return; }
+  if (!other) { el.hidden = true; return; }
   el.hidden = false;
 
   // An LLM_PROVIDER env var wins over the settings file, so saving here would
@@ -410,7 +673,7 @@ async function switchProvider(provider) {
     await api("/api/settings", json("POST", { provider }));
     await checkSetup();
     refreshUsage();
-    toast(`Now using ${provider === "gemini" ? "Gemini" : "OpenAI"}.`);
+    toast(`Now using ${PROVIDER_NAMES[provider] || provider}.`);
   } catch (e) {
     toast(e.message || "Could not switch provider.", true);
     btn.textContent = was;
@@ -458,7 +721,7 @@ function drawBudget(g, u) {
   if (g.exhausted) {
     el.classList.add("out");
     $("budgetText").textContent = u.fallback_ready
-      ? `Gemini spent for today — this run will continue on OpenAI`
+      ? `Gemini spent for today — this run will continue on ${u.fallback_to || "OpenAI"}`
       : `Gemini spent for today — back in ${fmtSpan(u.resets_in_seconds)}`;
   } else {
     if (frac >= 0.7) el.classList.add("low");
@@ -488,18 +751,22 @@ async function refreshUsage() {
     // Anything without a cap has no bar, so it still needs a plain count.
     if (g && !g.limit) rows.push(`<div><span>Gemini</span><b>${g.used} used</b></div>`);
     if (o && !o.limit) rows.push(`<div><span>OpenAI</span><b>${o.used} used</b></div>`);
-    if (!g && !o) rows.push(`<div><span>Requests</span><b>none yet today</b></div>`);
+    // Claude is billed per request, so the count is the thing worth seeing.
+    const c = u.providers.anthropic || null;
+    if (c) rows.push(`<div><span>Claude</span><b>${c.used} used</b></div>`);
+    if (!g && !o && !c) rows.push(`<div><span>Requests</span><b>none yet today</b></div>`);
     rows.push(`<div><span>Resets in</span><b>${fmtSpan(u.resets_in_seconds)}</b></div>`);
     $("usageInfo").innerHTML = rows.join("");
 
     let hint;
     if (g && g.exhausted && u.fallback_ready) {
-      hint = "Gemini is out for today — runs will continue on OpenAI automatically.";
+      hint = `Gemini is out for today — runs will continue on ${u.fallback_to || "OpenAI"} automatically.`;
     } else if (g && g.exhausted) {
-      hint = "Gemini is out for today. Add an OpenAI key below to keep going, "
-           + "or come back after the reset — a part-finished run picks up where it stopped.";
+      hint = "Gemini is out for today. Add a spare Gemini key, or a free Groq or OpenRouter "
+           + "key, under Settings to keep going, or come back after the reset — a "
+           + "part-finished run picks up where it stopped.";
     } else if (u.fallback_ready) {
-      hint = "If Gemini runs out mid-run, OpenAI takes over automatically.";
+      hint = `If Gemini runs out mid-run, ${u.fallback_to || "OpenAI"} takes over automatically.`;
     } else {
       hint = "A long video costs roughly one request per 20 minutes, plus two.";
     }
@@ -513,25 +780,66 @@ async function refreshUsage() {
 const KEY_LINKS = {
   gemini: ["Get a free Gemini key →", "https://aistudio.google.com/apikey"],
   groq:   ["Get a free Groq key →",   "https://console.groq.com/keys"],
+  openrouter: ["Get an OpenRouter key →", "https://openrouter.ai/keys"],
   openai: ["Get an OpenAI key →",     "https://platform.openai.com/api-keys"],
+  anthropic: ["Get a Claude API key →", "https://platform.claude.com/settings/keys"],
+  ollama: ["Get Ollama →", "https://ollama.com/download"],
+  // Any service: there is no one page to send them to, so no link is shown.
+  custom: ["Your provider's API key", ""],
 };
+
+// Ollama has no key. The same box takes its server address instead, and
+// empty means this computer, which is where nearly everyone runs it.
+function keyFieldFor(provider, keyEl) {
+  const local = provider === "ollama";
+  keyEl.type = local ? "text" : "password";
+  keyEl.placeholder = local ? "Leave empty: Philibert is found by itself"
+                            : keyEl.dataset.keyHint;
+}
 
 function keyLinkFor(provider) {
   const [label, href] = KEY_LINKS[provider] || KEY_LINKS.gemini;
   $("keyLink").textContent = label;
   $("keyLink").href = href;
+  $("keyLink").hidden = !href;
+  $("setCustomFld").hidden = provider !== "custom";
+  keyFieldFor(provider, $("setKey"));
+  const lbl = $("keyLink").previousSibling;
+  if (lbl && lbl.nodeType === 3)
+    lbl.nodeValue = provider === "ollama" ? "Philibert address (optional) " : "API key ";
 }
+$("setKey").dataset.keyHint = $("setKey").placeholder;
+$("setKey2").dataset.keyHint = $("setKey2").placeholder;
 $("setProvider").onchange = () => keyLinkFor($("setProvider").value);
+function keyField2For(p) {
+  keyFieldFor(p, $("setKey2"));
+  $("setCustomFld2").hidden = p !== "custom";
+  $("setKey2Label").textContent = p === "ollama" ? "Philibert address (optional)" : "Replace API key";
+  $("setSave2").textContent = p === "ollama" ? "Use Philibert" : "Save key";
+}
+$("setProvider2").onchange = () => keyField2For($("setProvider2").value);
 
-async function saveKey(providerEl, keyEl, btn, msgEl, onDone) {
+// `suffix` picks which pair of custom-provider boxes to read: "" for first-run
+// setup, "2" for Settings.
+async function saveKey(providerEl, keyEl, btn, msgEl, onDone, suffix = "") {
   const key = keyEl.value.trim();
-  if (!key && providerEl.value !== "philibert") { msgEl.innerHTML = `<div class="err">Paste a key first.</div>`; return; }
+  const provider = providerEl.value;
+  const local = provider === "ollama";
+  const custom = provider === "custom";
+  if (!key && !local) { msgEl.innerHTML = `<div class="err">Paste a key first.</div>`; return; }
   const label = btn.textContent;
   btn.disabled = true;
-  btn.textContent = "Saving…";
+  btn.textContent = local ? "Checking Philibert…" : custom ? "Checking…" : "Saving…";
   try {
-    await api("/api/settings", json("POST", { provider: providerEl.value, api_key: key }));
-    msgEl.innerHTML = `<div class="ok-box">Saved. You're ready to go.</div>`;
+    const body = local ? { provider, host: key || undefined }
+      : custom ? { provider, api_key: key,
+                   base_url: $("setBase" + suffix).value.trim(),
+                   model: $("setCustomModel" + suffix).value.trim() }
+      : { provider, api_key: key };
+    const r = await api("/api/settings", json("POST", body));
+    msgEl.innerHTML = local
+      ? `<div class="ok-box">Using ${esc(r.model)} on Philibert. You're ready to go.</div>`
+      : `<div class="ok-box">Saved. You're ready to go.</div>`;
     keyEl.value = "";
     checkSetup();
     if (onDone) setTimeout(onDone, 1100);
@@ -545,10 +853,10 @@ async function saveKey(providerEl, keyEl, btn, msgEl, onDone) {
 
 $("setSave").onclick = () =>
   saveKey($("setProvider"), $("setKey"), $("setSave"), $("setMsg"),
-          () => $("setup").classList.add("hidden"));
+          () => $("setup").classList.add("hidden"), "");
 
 $("setSave2").onclick = () =>
-  saveKey($("setProvider2"), $("setKey2"), $("setSave2"), $("setMsg2"), null);
+  saveKey($("setProvider2"), $("setKey2"), $("setSave2"), $("setMsg2"), null, "2");
 
 // ------------------------------------------------------------ YouTube sign-in
 //
@@ -708,36 +1016,117 @@ let ytuWatch = null;
 
 function ytuRows(s) {
   const rows = [];
-  let who;
-  if (s.connected) who = s.channel_title || "Connected";
-  else if (s.connect_state === "waiting") who = "Waiting for you to sign in…";
-  else who = "Not connected";
-  rows.push(`<div><span>Channel</span><b>${esc(I18N.t(who))}</b></div>`);
+  if (!s.connected) {
+    const who = s.connect_state === "waiting" ? "Waiting for you to sign in…" : "Not connected";
+    rows.push(`<div><span>Channel</span><b>${esc(I18N.t(who))}</b></div>`);
+  } else if (s.connect_state === "waiting") {
+    rows.push(`<div><span>Adding a channel</span><b>${esc(I18N.t("Waiting for you to sign in…"))}</b></div>`);
+  }
   const client = s.client === "yours" ? "Your own"
     : s.client === "builtin" ? "ClipMint's" : "None set up yet";
   rows.push(`<div><span>Google client</span><b>${esc(I18N.t(client))}</b></div>`);
   return rows.join("");
 }
 
-// Until Google verifies the app, its sign-in opens on a "Google hasn't
+// ---- connected channels, each shown with its picture so two never get mixed up
+
+function ytAccounts() { return (ytu && ytu.accounts) || []; }
+
+function ytAccount(id) {
+  const all = ytAccounts();
+  return all.find((a) => a.id === id) || all.find((a) => a.default) || all[0] || null;
+}
+
+function ytName(a) { return (a && a.channel_title) || I18N.t("your channel"); }
+
+// The channel's picture, or its first letter on a colour of its own when
+// YouTube gave none, so even two pictureless channels look different.
+function ytAvatar(a, cls = "") {
+  if (a && a.avatar) return `<img class="yt-av ${cls}" src="${esc(a.avatar)}" alt="">`;
+  const name = ytName(a);
+  let h = 0;
+  for (const ch of (a && a.id) || name) h = (h * 31 + ch.charCodeAt(0)) % 360;
+  return `<span class="yt-av blank ${cls}" style="--h:${h}" aria-hidden="true">${
+    esc((name.trim()[0] || "?").toUpperCase())}</span>`;
+}
+
+// The channel this session last picked to upload to: the next upload starts
+// there, so a run of clips for a second channel needn't be re-picked each time.
+// Not kept across launches -- a fresh start goes back to the default.
+let ytPicked = "";
+
+function ytPickedAccount() {
+  const a = ytAccounts().find((x) => x.id === ytPicked);
+  return a || ytAccount("");
+}
+
+// A row of channels to pick one from. `name` is the radio group's name.
+function ytPicker(name, selected) {
+  const all = ytAccounts();
+  return `<div class="yt-pick" role="radiogroup" aria-label="${esc(I18N.t("Channel"))}">${all.map((a) => `
+    <label class="yt-chan" title="${esc(ytName(a))}">
+      <input type="radio" name="${esc(name)}" value="${esc(a.id)}" ${a.id === selected ? "checked" : ""}>
+      ${ytAvatar(a)}
+      <span class="yt-chan-txt"><b>${esc(ytName(a))}</b>${
+        a.channel_handle ? `<small>${esc(a.channel_handle)}</small>` : ""}</span>
+    </label>`).join("")}</div>`;
+}
+
+function ytPickerValue(name) {
+  const el = document.querySelector(`input[name="${name}"]:checked`);
+  return el ? el.value : (ytAccount("") || {}).id || "";
+}
+
+function paintYtuAccounts(s) {
+  const list = $("ytuAccounts");
+  const all = s.accounts || [];
+  list.hidden = !all.length;
+  list.innerHTML = all.map((a) => `
+    <div class="ytu-acct">
+      ${ytAvatar(a)}
+      <div class="ytu-acct-txt"><b>${esc(ytName(a))}</b>
+        <small>${esc(a.channel_handle || "")}${a.channel_handle && a.default ? " · " : ""}${
+          a.default ? esc(I18N.t("Default")) : ""}</small></div>
+      ${a.default || all.length < 2 ? ""
+        : `<button class="qbtn" data-ytdefault="${esc(a.id)}">${esc(I18N.t("Make default"))}</button>`}
+      <button class="qbtn" data-ytdrop="${esc(a.id)}">${esc(I18N.t("Disconnect"))}</button>
+    </div>`).join("");
+  list.querySelectorAll("[data-ytdefault]").forEach((b) => {
+    b.onclick = async () => {
+      try {
+        ytu = await api("/api/youtube/default", json("POST", { account: b.dataset.ytdefault }));
+        paintYtu();
+      } catch (e) { toast(e.message, true); }
+    };
+  });
+  list.querySelectorAll("[data-ytdrop]").forEach((b) => {
+    b.onclick = () => disconnectYouTube(b.dataset.ytdrop);
+  });
+}
+
+// Google closed the verification request in December 2026: it won't verify an
+// app that also clips YouTube links. So sign-in opens on a "Google hasn't
 // verified this app" screen. Say so first, or it reads as a scam warning.
 function unverifiedNote(s) {
   const whose = s.client === "yours"
     ? "your own Google client isn't verified by Google"
-    : "ClipMint hasn't finished Google's app verification yet";
+    : "Google doesn't verify apps that can also make clips from YouTube links";
   return I18N.t(`Google will show a “Google hasn't verified this app” warning. That's because `
     + `${whose}, not because anything is wrong. Click Advanced, then Go to ClipMint (unsafe), `
-    + `to carry on. The app still only gets permission to upload.`);
+    + `to carry on. The app can upload videos and see your channel, but not delete or change anything.`);
 }
 
 function paintYtu() {
   const s = ytu;
   if (!s) return;
   $("ytuInfo").innerHTML = ytuRows(s);
+  paintYtuAccounts(s);
   $("ytuUnverified").hidden = s.connected || !s.client;
   $("ytuUnverified").textContent = unverifiedNote(s);
-  $("ytuConnect").hidden = s.connected;
-  $("ytuDisconnect").hidden = !s.connected;
+  const full = (s.accounts || []).length >= (s.max_accounts || 10);
+  $("ytuConnect").hidden = full;
+  $("ytuConnectLabel").textContent = I18N.t(s.connected ? "Connect another channel" : "Connect YouTube");
+  $("ytuDisconnect").hidden = (s.accounts || []).length < 2;
   $("ytuClientClear").hidden = s.client !== "yours";
   if (!s.client) $("ytuOwn").open = true;
 
@@ -746,8 +1135,9 @@ function paintYtu() {
     hint = "This build has no Google client of its own yet. Make a free one in Google Cloud "
          + "and paste it below — docs/youtube-upload.md walks through it in about ten minutes.";
   } else if (s.connected) {
-    hint = "Open any clip, press Boost, and the YouTube tab has an Upload button. "
-         + "You can withdraw access any time at myaccount.google.com/permissions.";
+    hint = "Open any clip, press Boost, and the YouTube tab has an Upload button where you "
+         + "pick the channel. To add another channel, connect again and choose its account "
+         + "on Google's page. You can withdraw access any time at myaccount.google.com/permissions.";
   } else {
     hint = "Your browser opens Google's sign-in. Pick the channel the clips should go to.";
   }
@@ -777,8 +1167,8 @@ function watchConnect() {
     const s = await loadYtu();
     if (!s || s.connect_state !== "waiting" || Date.now() > until) {
       clearInterval(ytuWatch);
-      if (s && s.connected) {
-        toast(`Connected to ${s.channel_title || "YouTube"}.`);
+      if (s && s.connect_state === "connected") {
+        toast(`Connected to ${s.connected_title || "YouTube"}.`);
         if ($("player").classList.contains("seo-on")) renderUploadBox();
       }
     }
@@ -799,21 +1189,26 @@ async function connectYouTube() {
 }
 $("ytuConnect").onclick = connectYouTube;
 
-$("ytuDisconnect").onclick = () => {
-  ask("Disconnect YouTube?",
+// One channel by its account id, or every channel with none.
+function disconnectYouTube(account) {
+  const a = account ? ytAccounts().find((x) => x.id === account) : null;
+  ask(a ? `Disconnect ${ytName(a)}?` : "Disconnect every channel?",
       "ClipMint gives its upload permission back to Google. Videos already uploaded stay "
       + "exactly where they are.",
       async () => {
         try {
-          ytu = await api("/api/youtube/disconnect", json("POST", {}));
+          ytu = await api("/api/youtube/disconnect", json("POST", { account: account || "" }));
+          if (ytPicked === account) ytPicked = "";
           $("ytuMsg").innerHTML = "";
           paintYtu();
-          toast("YouTube disconnected.");
+          toast(a ? `${ytName(a)} disconnected.` : "YouTube disconnected.");
+          if ($("player").classList.contains("seo-on")) renderUploadBox();
         } catch (e) {
           toast(e.message, true);
         }
       });
-};
+}
+$("ytuDisconnect").onclick = () => disconnectYouTube("");
 
 async function saveYtuClient(text) {
   $("ytuMsg").innerHTML = "";
@@ -886,8 +1281,12 @@ function renderUploadBox() {
   }
 
   const when = done && done.publish_at ? new Date(done.publish_at) : null;
+  // Which channel it went to, with that channel's picture when it is still connected.
+  const doneOn = done && (ytAccounts().find((a) => a.channel_id && a.channel_id === done.channel_id)
+                          || (done.channel_title ? { channel_title: done.channel_title, id: done.channel_id } : null));
   const doneLine = done ? `
     <div class="yu-done">
+      ${doneOn ? `<span class="yu-done-chan">${ytAvatar(doneOn, "sm")}<b>${esc(ytName(doneOn))}</b></span>` : ""}
       <span class="seo-why" style="margin:0">${esc(
         done.kept_private ? I18N.t("Uploaded, but YouTube kept it private.")
         : when ? `${I18N.t("Scheduled for")} ${when.toLocaleString()}.`
@@ -899,9 +1298,12 @@ function renderUploadBox() {
   const cats = (s.categories || []).map(([id, name]) =>
     `<option value="${esc(id)}">${esc(I18N.t(name))}</option>`).join("");
 
+  const picked = ytPickedAccount();
   box.innerHTML = head + doneLine + `
-    <p class="seo-why">${esc(I18N.t("Goes to"))} <b>${esc(s.channel_title || "your channel")}</b>
-      ${esc(I18N.t("with the title, description and tags above, exactly as they are in the boxes."))}</p>
+    <div class="fld"><span>${esc(I18N.t(ytAccounts().length > 1 ? "Channel — pick where it goes" : "Channel"))}</span>
+      ${ytPicker("yuAcct", picked && picked.id)}</div>
+    <p class="seo-why">${esc(I18N.t(
+      "Goes up with the title, description and tags above, exactly as they are in the boxes."))}</p>
     <label class="fld"><span>${esc(I18N.t("Who can see it"))}</span>
       <select id="yuPrivacy">
         <option value="public">${esc(I18N.t("Public — now"))}</option>
@@ -916,8 +1318,7 @@ function renderUploadBox() {
       "Made for kids — YouTube's legal question, answer it honestly"))}</span></label>
     <p class="sf-hint" style="margin:-4px 0 12px">${esc(I18N.t(
       "Only upload what you have the rights to. A clip of someone else's video can get a copyright strike."))}</p>
-    <button class="btn yt" id="yuGo"><svg><use href="#i-yt"/></svg><span>${esc(I18N.t(
-      done ? "Upload again" : "Upload to YouTube"))}</span></button>
+    <button class="btn yt" id="yuGo"><svg><use href="#i-yt"/></svg><span id="yuGoLabel"></span></button>
     <div class="yu-prog" id="yuProg" hidden><div class="bar"><i id="yuBar"></i></div><p id="yuProgText"></p></div>
     <div id="yuMsg"></div>`;
 
@@ -929,6 +1330,19 @@ function renderUploadBox() {
   const syncWhen = () => { $("yuWhenFld").hidden = $("yuPrivacy").value !== "schedule"; };
   $("yuPrivacy").onchange = syncWhen;
   syncWhen();
+
+  // The button names the channel, so the last thing read before pressing it
+  // is where the clip is going.
+  const syncGo = () => {
+    const a = ytAccount(ytPickerValue("yuAcct"));
+    const verb = $("yuPrivacy").value === "schedule" ? "Schedule on" : done ? "Upload again to" : "Upload to";
+    $("yuGoLabel").textContent = `${I18N.t(verb)} ${ytName(a)}`;
+  };
+  box.querySelectorAll('input[name="yuAcct"]').forEach((r) => {
+    r.onchange = () => { ytPicked = r.value; syncGo(); };
+  });
+  $("yuPrivacy").addEventListener("change", syncGo);
+  syncGo();
 
   box.querySelectorAll("[data-yuopen]").forEach((b) => {
     b.onclick = () => api("/api/youtube/open",
@@ -965,6 +1379,8 @@ async function startYouTubeUpload(c) {
   }
   const prefs = { privacy, category: $("yuCat").value, kids: $("yuKids").checked };
   yuRemember(prefs);
+  const account = ytPickerValue("yuAcct");
+  ytPicked = account;
 
   const key = `${jobOf(c)}/${c.file}`;
   $("yuMsg").innerHTML = "";
@@ -980,6 +1396,7 @@ async function startYouTubeUpload(c) {
         publish_at: publishAt,
         made_for_kids: prefs.kids,
         category: prefs.category,
+        account,
       }));
     ytUploads[key] = st.id;
     followUpload(key, st.id);
@@ -1096,7 +1513,8 @@ function paintBulkPlan() {
     if (on) n++;
   }
   if (!bulk.running) {
-    $("bkGoLabel").textContent = n === 1 ? "Upload 1 clip" : `Upload ${n} clips`;
+    const to = ytName(ytAccount(ytPickerValue("bkAcct")));
+    $("bkGoLabel").textContent = n === 1 ? `Upload 1 clip to ${to}` : `Upload ${n} clips to ${to}`;
     $("bkGo").disabled = n === 0;
   }
 }
@@ -1133,8 +1551,18 @@ async function openBulk(runId) {
     })),
   };
 
-  $("bkSub").textContent = `${run.source_title || "Clips from an earlier run"} · going to `
-    + (ytu.channel_title || "your channel");
+  // The channel goes first and stays in view: twenty clips scheduled onto the
+  // wrong channel is the mistake this dialog most needs to prevent.
+  const paintBkChannel = () => {
+    const a = ytAccount(ytPickerValue("bkAcct"));
+    $("bkSub").textContent = `${run.source_title || "Clips from an earlier run"} · `
+      + `${I18N.t("going to")} ${ytName(a)}`;
+  };
+  $("bkChannel").innerHTML = ytPicker("bkAcct", (ytPickedAccount() || {}).id);
+  $("bkChannel").querySelectorAll('input[name="bkAcct"]').forEach((r) => {
+    r.onchange = () => { ytPicked = r.value; paintBkChannel(); paintBulkPlan(); };
+  });
+  paintBkChannel();
   $("bkCat").innerHTML = (ytu.categories || []).map(([id, name]) =>
     `<option value="${esc(id)}">${esc(I18N.t(name))}</option>`).join("");
   $("bkCat").value = (ytu.categories || []).some(([id]) => id === prefs.category)
@@ -1144,9 +1572,13 @@ async function openBulk(runId) {
   $("bkGap").value = "24";
   $("bkWhen").value = yuDefaultWhen();
   $("bkMsg").innerHTML = "";
+  // A finished batch leaves this button saying "Close"; a fresh one starts
+  // with something to cancel again.
+  $("bkCancel").textContent = I18N.t("Cancel");
   [$("bkPrivacy"), $("bkWhen"), $("bkGap"), $("bkCat"), $("bkKids")].forEach((el) => {
     el.disabled = false;
   });
+  $("bkChannel").querySelectorAll("input").forEach((el) => { el.disabled = false; });
 
   $("bkList").innerHTML = bulk.rows.map((r) => `
     <div class="bk-row" data-bk="${r.idx}">
@@ -1247,6 +1679,8 @@ $("bkGo").onclick = async () => {
 
   const kids = $("bkKids").checked;
   const category = $("bkCat").value;
+  const account = ytPickerValue("bkAcct");
+  ytPicked = account;
   yuRemember({ ...yuPrefs(), category, kids });
 
   bulk.running = true;
@@ -1255,6 +1689,7 @@ $("bkGo").onclick = async () => {
   $("bkGoLabel").textContent = "Uploading…";
   $("bkCancel").textContent = "Close";
   [$("bkPrivacy"), $("bkWhen"), $("bkGap"), $("bkCat"), $("bkKids")].forEach((el) => { el.disabled = true; });
+  $("bkChannel").querySelectorAll("input").forEach((el) => { el.disabled = true; });
   $("bkList").querySelectorAll("input, textarea").forEach((el) => { el.disabled = true; });
 
   // Queue them in order. Each one's words are saved to the clip first when
@@ -1280,14 +1715,14 @@ $("bkGo").onclick = async () => {
           title: item.title, description: item.description, tags: item.tags,
           privacy: privacy === "schedule" ? "private" : privacy,
           publish_at: when ? when.toISOString() : null,
-          made_for_kids: kids, category,
+          made_for_kids: kids, category, account,
         }));
       bulk.ids[r.idx] = st.id;
       ytUploads[r.key] = st.id;       // so an open Boost panel follows it too
       bulkState(r, "Waiting its turn");
     } catch (e) {
       bulkState(r, e.message, "bad");
-      if (/isn't connected|Connect it/i.test(e.message)) {
+      if (/isn't connected|Connect it|connect it again/i.test(e.message)) {
         $("bkMsg").innerHTML = `<div class="err">${esc(e.message)}</div>`;
         break;
       }
@@ -1478,16 +1913,104 @@ async function openExternal(what) {
     toast(e.message, true);
   }
 }
+$("creditSite").onclick = (e) => { e.preventDefault(); openExternal("site"); };
 $("creditYt").onclick = (e) => { e.preventDefault(); openExternal("author-youtube"); };
 $("creditGh").onclick = (e) => { e.preventDefault(); openExternal("author-github"); };
 $("creditLi").onclick = (e) => { e.preventDefault(); openExternal("author-linkedin"); };
 $("creditDc").onclick = (e) => { e.preventDefault(); openExternal("author-discord"); };
 $("creditDonate").onclick = (e) => { e.preventDefault(); openExternal("donate"); };
 
+// ---------------------------------------------------------------- festive
+//
+// A greeting on the launch card for a festival, on its dates only, by the
+// user's own clock. Dated by year because Diwali moves every year: a rule like
+// "early November" would be wrong more often than right. Diwali 2026 is the
+// 8th, so it runs the eve and the day. ?festive=diwali shows it on any date,
+// for screenshots.
+
+const FESTIVE = { diwali: ["2026-11-07", "2026-11-08"] };
+
+function festiveToday() {
+  try {
+    const f = new URLSearchParams(location.search).get("festive");
+    if (f && FESTIVE[f]) return f;
+  } catch (_) { /* fall through to the date */ }
+  const d = new Date();
+  const ymd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  return Object.keys(FESTIVE).find((k) => FESTIVE[k].includes(ymd)) || null;
+}
+
+// A clay lamp: glow, flame, bowl. One gradient set is shared by every lamp.
+const DIYA_SVG = `<svg viewBox="0 0 40 40">
+  <circle class="wf-glow" cx="20" cy="14" r="13" fill="url(#wfGlow)"/>
+  <g class="wf-flame">
+    <path d="M20 2.5C24.5 9.5 26 14 20 21 14 14 15.5 9.5 20 2.5Z" fill="url(#wfFlame)"/>
+    <path d="M20 10.5c2 3 2.4 6 0 9.5-2.4-3.5-2-6.5 0-9.5Z" fill="#fff6cf"/>
+  </g>
+  <path d="M19.4 19.5h1.2v3.4h-1.2z" fill="#3a2410"/>
+  <path d="M4 23h32c-1 8-7.5 12.5-16 12.5S5 31 4 23Z" fill="url(#wfClay)"/>
+  <ellipse cx="20" cy="23" rx="16" ry="2.8" fill="#f08a45"/>
+  <ellipse cx="20" cy="23.2" rx="12.5" ry="1.6" fill="#7a2f12"/>
+  <circle cx="11" cy="29" r="1.3" fill="#ffd27a"/><circle cx="20" cy="31.5" r="1.3" fill="#ffd27a"/><circle cx="29" cy="29" r="1.3" fill="#ffd27a"/>
+  <circle cx="15.5" cy="30.6" r=".8" fill="#fff0c2"/><circle cx="24.5" cy="30.6" r=".8" fill="#fff0c2"/>
+</svg>`;
+
+const DIYA_DEFS = `<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <radialGradient id="wfGlow"><stop offset="0" stop-color="#ffcc55" stop-opacity=".85"/><stop offset="1" stop-color="#ff8a00" stop-opacity="0"/></radialGradient>
+  <linearGradient id="wfFlame" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#ff5a00"/><stop offset=".55" stop-color="#ffb300"/><stop offset="1" stop-color="#ffe680"/></linearGradient>
+  <linearGradient id="wfClay" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#d2602c"/><stop offset="1" stop-color="#8e3414"/></linearGradient>
+</defs></svg>`;
+
+// A marigold toran: four swags of flowers, a mango leaf at each low point.
+function drawToran(svg) {
+  const W = 460, swags = 4, per = 10, sag = 15;
+  const flowers = ["#ff7a00", "#ffb300", "#ff9100", "#ffc83d"];
+  let out = `<path d="M0 3H${W}" stroke="#7a4a1a" stroke-width="1.2"/>`;
+  for (let s = 0; s < swags; s++) {
+    const x0 = (s * W) / swags, x1 = ((s + 1) * W) / swags;
+    const xm = (x0 + x1) / 2, ym = 4 + sag;
+    out += `<path d="M${xm} ${ym + 3}c5 6 4 11 0 15-4-4-5-9 0-15Z" fill="#2f9e4f"/>`
+         + `<path d="M${xm} ${ym + 4}v12" stroke="#1d6b33" stroke-width=".7"/>`;
+    for (let i = 0; i <= per; i++) {
+      const t = i / per;
+      const x = x0 + (x1 - x0) * t;
+      const y = 4 + sag * Math.sin(Math.PI * t);
+      const c = flowers[(s + i) % flowers.length];
+      out += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="5.4" fill="${c}"/>`
+           + `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="2" fill="#c24e00" opacity=".55"/>`;
+    }
+  }
+  svg.innerHTML = out;
+}
+
+function setupFestive() {
+  const fest = festiveToday();
+  if (fest !== "diwali") return;
+  const diyas = $("wfDiyas");
+  diyas.innerHTML = DIYA_DEFS + Array.from({ length: 5 },
+    () => `<span class="wf-diya">${DIYA_SVG}</span>`).join("");
+  drawToran($("wfToran"));
+  // Sparks start spread out in time, so the first second already has some.
+  $("wfSparks").innerHTML = Array.from({ length: 14 }, (_, i) => {
+    const left = 6 + Math.random() * 88;
+    const dx = Math.round((Math.random() - .5) * 60);
+    const dur = (3.2 + Math.random() * 2.4).toFixed(2);
+    const delay = (-(i / 14) * 5).toFixed(2);
+    return `<i style="left:${left.toFixed(1)}%;--dx:${dx}px;animation-duration:${dur}s;animation-delay:${delay}s"></i>`;
+  }).join("");
+  $("wFest").classList.remove("hidden");
+  $("wfToran").classList.remove("hidden");
+  $("welcome").classList.add("fest");
+}
+setupFestive();
+
 // ---------------------------------------------------------------- welcome
 //
-// Shown at every launch. Nothing is remembered about it: the app introduces
-// itself and asks once per session, and the sidebar credit opens it again.
+// Shown at every launch. Nothing is remembered between launches: the app
+// introduces itself once per session, and the sidebar credit opens it again.
+// A reload is not a launch -- switching profile reloads the page, and the
+// card coming back on every switch read as a bug -- so the session keeps a
+// note that it has been shown.
 // It is a plain overlay rather than a native dialog because the packaged app
 // runs inside a WebView2 window -- there is nothing else on screen to be
 // modal against, and <dialog>'s own backdrop cannot take the page's blur.
@@ -1518,6 +2041,8 @@ function closeWelcome() {
   setTimeout(() => { w.hidden = true; }, 280);
   if (welcomeReturn && welcomeReturn.focus) welcomeReturn.focus();
   welcomeReturn = null;
+  // The launch-count question waited for this screen to be out of the way.
+  checkCount();
 }
 
 $("wClose").onclick = closeWelcome;
@@ -1531,6 +2056,276 @@ document.querySelectorAll("[data-open]").forEach((b) => {
   b.onclick = () => openExternal(b.dataset.open);
 });
 $("wDonate").onclick = () => openExternal("donate");
+
+// ---------------------------------------------------------------- feedback
+//
+// Two ways in: a Google Form for anyone, and GitHub's issue chooser for people
+// with an account. The app sends nothing itself -- both open in the browser,
+// and only when the user picks one.
+//
+// It asks on its own, too, because almost nobody goes looking for a feedback
+// link. The moment is right after a run that made clips, when the user closes
+// the player: they have just watched what it made, so the answer is about
+// something real. It asks after the 1st, 4th and 10th such runs, and stops for
+// good the first time the user picks any way to answer.
+//
+// The card above the clips is separate, and comes back after every run: a run
+// that went wrong is news even from someone who has answered before. Their own
+// words go into the form's matching question. A run that failed outright has
+// no clips to sit above, so the same card moves under the error instead.
+//
+// The stars are the shortest path there is: one tap opens the form with that
+// rating and this OS already chosen, so the person only has to press Submit.
+
+const FB_KEY = "clipmint.feedback";
+const FB_ASK_AT = [1, 4, 10];            // runs that made clips
+let feedbackDue = false;
+
+function fbState() {
+  try { return JSON.parse(localStorage.getItem(FB_KEY) || "{}") || {}; }
+  catch (_) { return {}; }
+}
+function fbSave(s) {
+  try { localStorage.setItem(FB_KEY, JSON.stringify(s)); } catch (_) { /* a nicety */ }
+}
+
+function openFeedback(prompted) {
+  closeWelcome();
+  closeSubscribe();
+  $("fbTitle").textContent = I18N.t(prompted ? "How were your clips?" : "Send feedback");
+  $("feedback").classList.remove("hidden");
+  body.classList.add("confirm-on");
+  // Not on a star: a focused star looks already chosen, and Enter would
+  // send a 1 nobody meant.
+  $("fbClose").focus();
+}
+function closeFeedback() {
+  if ($("feedback").classList.contains("hidden")) return;
+  $("feedback").classList.add("hidden");
+  body.classList.remove("confirm-on");
+}
+
+// Any way of answering counts: the app never learns whether the form was
+// submitted, and asking again someone who just tried would be the fastest way
+// to lose them.
+function feedbackGiven() {
+  const s = fbState();
+  s.done = true;
+  fbSave(s);
+  feedbackDue = false;
+  closeFeedback();
+  showFeedbackStrip();
+  toast(I18N.t("Opened in your browser. Thank you!"));
+}
+
+async function openFeedbackForm(rating, kind, text) {
+  try {
+    const d = await api(`/api/open-feedback?rating=${rating || 0}`,
+      json("POST", { kind: kind || "", text: text || "" }));
+    askHide();
+    feedbackGiven();
+    // A browser address only holds so much. Nothing they typed is dropped
+    // without saying so.
+    if (d.shortened) copy(text, "Too long to fill in whole. All of it is copied, so you can paste it in.");
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+// `hidden` lasts until the next run. Someone who answered on an older version
+// has only `done`, which means the same until then.
+function showFeedbackStrip() {
+  const s = fbState();
+  const hidden = s.hidden === undefined ? !!s.done : s.hidden;
+  const on = ((s.runs || 0) >= 1 || s.had) && !hidden;
+  if ($("fbStrip").parentNode === $("fbHome")) $("fbStrip").classList.toggle("hidden", !on);
+}
+
+let askKind = "";
+function askPick(kind) {
+  askKind = kind;
+  $("fbStrip").querySelectorAll("[data-kind]").forEach((b) => {
+    b.classList.toggle("on", b.dataset.kind === kind);
+    b.setAttribute("aria-pressed", String(b.dataset.kind === kind));
+  });
+  $("fbWrite").classList.toggle("hidden", !kind);
+}
+function askPlace(failed) {
+  $(failed ? "fbFail" : "fbHome").appendChild($("fbStrip"));
+  $("fbStrip").classList.toggle("failed", failed);
+  $("fbAskTitle").textContent = I18N.t(failed ? "This run went wrong. Tell me about it?" : "How did these come out?");
+  $("fbAskSub").textContent = I18N.t(failed
+    ? "The error is filled in below. Add what you were doing, and change anything you like."
+    : "Did anything crash, look off or annoy you? Got an idea? Tell me, I read every one.");
+  $("fbText").value = "";
+  askPick("");
+}
+function askHide() {
+  const s = fbState();
+  s.hidden = true;
+  fbSave(s);
+  askPlace(false);
+  showFeedbackStrip();
+}
+// The account name in a Windows, Mac or Linux path is nobody's business.
+function withoutUserName(text) {
+  return String(text || "").replace(/([\\/](?:Users|home)[\\/]+)[^\\/\r\n]+/gi, "$1…");
+}
+function askAboutFailure(error) {
+  askPlace(true);
+  $("fbText").value = withoutUserName(error).slice(0, 400);
+  askPick("wrong");
+  $("fbStrip").classList.remove("hidden");
+}
+
+function feedbackHadClips() {
+  const s = fbState();
+  if (s.had) return;
+  s.had = true;
+  fbSave(s);
+  showFeedbackStrip();
+}
+
+// Called once per run that made clips.
+function feedbackCountRun() {
+  const s = fbState();
+  s.runs = (s.runs || 0) + 1;
+  if (!s.done && FB_ASK_AT.includes(s.runs)) feedbackDue = true;
+  s.hidden = false;       // new clips, new question
+  fbSave(s);
+  askPlace(false);
+  showFeedbackStrip();
+  showFollowStrip();
+}
+// Called when the player closes: the moment to ask, if it is due.
+function feedbackMaybeAsk() {
+  if (!feedbackDue) return;
+  feedbackDue = false;
+  if (fbState().done) return;
+  setTimeout(() => openFeedback(true), 400);
+}
+
+$("gFeedback").onclick = () => { body.classList.remove("drawer-on"); openFeedback(false); };
+$("gSupport").onclick = () => { body.classList.remove("drawer-on"); openExternal("donate"); };
+$("wFeedback").onclick = () => openFeedback(false);
+$("fbClose").onclick = closeFeedback;
+$("feedback").addEventListener("click", (e) => { if (e.target === $("feedback")) closeFeedback(); });
+$("fbRate").querySelectorAll("[data-rate]").forEach((b) => {
+  b.onclick = () => openFeedbackForm(Number(b.dataset.rate));
+});
+$("fbForm").onclick = () => openFeedbackForm(0);
+// The GitHub row opens through the [data-open] handler above; this only
+// records the answer and closes the card behind it.
+$("feedback").querySelectorAll("[data-open]").forEach((b) => {
+  b.addEventListener("click", feedbackGiven);
+});
+$("fbStrip").querySelectorAll("[data-kind]").forEach((b) => {
+  b.onclick = () => {
+    askPick(askKind === b.dataset.kind ? "" : b.dataset.kind);
+    if (askKind) $("fbText").focus();
+  };
+});
+$("fbSend").onclick = () => openFeedbackForm(0, askKind, $("fbText").value.trim());
+$("fbCoffee").onclick = () => openExternal("donate");
+$("fbStripX").onclick = askHide;
+showFeedbackStrip();
+
+// ---------------------------------------------------------------- follow
+//
+// Thousands of downloads, a couple of dozen followers: the links lived in the
+// masthead, where nobody looks while clips are coming out. This asks in the
+// one place people are already happy, above clips they just made, from the
+// first run that made clips, so it never greets someone the app has not yet
+// worked for. Any follow button ends it for good; the x hides it for a month.
+// It never touches the clips or what gets uploaded.
+
+const FOLLOW_KEY = "clipmint.follow";
+const FOLLOW_AFTER_RUNS = 1;
+const FOLLOW_SNOOZE_MS = 30 * 24 * 3600e3;
+
+function followState() {
+  try { return JSON.parse(localStorage.getItem(FOLLOW_KEY) || "{}") || {}; }
+  catch (_) { return {}; }
+}
+function followSave(s) {
+  try { localStorage.setItem(FOLLOW_KEY, JSON.stringify(s)); } catch (_) { /* a nicety */ }
+}
+function showFollowStrip() {
+  const s = followState();
+  const ran = fbState().runs || 0;
+  const on = (ran >= FOLLOW_AFTER_RUNS || fbState().had) && !s.done
+    && !(s.snoozed && Date.now() - s.snoozed < FOLLOW_SNOOZE_MS);
+  $("followStrip").classList.toggle("hidden", !on);
+}
+$("followStrip").querySelectorAll("[data-follow]").forEach((b) => {
+  b.addEventListener("click", () => {
+    const s = followState();
+    s.done = true;
+    followSave(s);
+    showFollowStrip();
+    toast(I18N.t("Opened in your browser. Thank you!"));
+  });
+});
+document.querySelectorAll('.w-links [data-open^="author-"]').forEach((b) => {
+  if (b.dataset.open === "author-discord") return;
+  b.addEventListener("click", () => {
+    const s = followState();
+    s.done = true;
+    followSave(s);
+    showFollowStrip();
+  });
+});
+// The strip above is easy to scroll past, so every run that makes clips also
+// asks with a card of its own. It stops for good once Subscribe is pressed (the
+// app cannot see whether they went through with it, and asking someone who
+// just did would only annoy them); "Not now" only waits for the next run. Like
+// the strip, it never touches the clips: everything works whatever they pick.
+
+const SUB_KEY = "clipmint.subscribe";
+
+function subState() {
+  try { return JSON.parse(localStorage.getItem(SUB_KEY) || "{}") || {}; }
+  catch (_) { return {}; }
+}
+function openSubscribe() {
+  if (subState().done) return;
+  // Never on top of another card: the feedback one has the moment, this waits.
+  if (!$("feedback").classList.contains("hidden") || body.classList.contains("welcome-on")) return;
+  $("subscribe").classList.remove("hidden");
+  body.classList.add("confirm-on");
+  $("subClose").focus();
+}
+function closeSubscribe() {
+  if ($("subscribe").classList.contains("hidden")) return;
+  $("subscribe").classList.add("hidden");
+  body.classList.remove("confirm-on");
+}
+$("subGo").onclick = () => {
+  openExternal("author-subscribe");
+  try { localStorage.setItem(SUB_KEY, JSON.stringify({ done: true })); } catch (_) { /* a nicety */ }
+  const f = followState();
+  f.done = true;
+  followSave(f);
+  showFollowStrip();
+  closeSubscribe();
+  toast(I18N.t("Opened in your browser. Thank you!"));
+};
+// A coffee is not a subscription, so this leaves both asks as they were.
+$("subCoffee").onclick = () => {
+  openExternal("donate");
+  closeSubscribe();
+  toast(I18N.t("Opened in your browser. Thank you!"));
+};
+$("subClose").onclick = closeSubscribe;
+$("subscribe").addEventListener("click", (e) => { if (e.target === $("subscribe")) closeSubscribe(); });
+
+$("followStripX").onclick = () => {
+  const s = followState();
+  s.snoozed = Date.now();
+  followSave(s);
+  showFollowStrip();
+};
+showFollowStrip();
 
 // Copied rather than handed to a mail client: plenty of Windows installs have
 // no default mail app, and a mailto: that opens nothing looks like a dead
@@ -1719,7 +2514,10 @@ if ($("verCheck")) {
 async function checkUpdateAndShow() {
   toast("Checking for updates…");
   await checkUpdate(true);
-  if (updateState && (updateState.status === "update" || updateState.status === "rollback")) {
+  // "ahead" is the build being newer than the latest release, where the card
+  // offers the way back. This used to test for "rollback", a status the
+  // updater has never sent, so on such a build the button answered nothing.
+  if (updateState && (updateState.status === "update" || updateState.status === "ahead")) {
     openWelcome();
     $("wUpdate").scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
@@ -1771,7 +2569,14 @@ window.addEventListener("blur", reportAttention);
 setInterval(reportAttention, 20 * 1000);
 reportAttention();
 
-openWelcome();
+function welcomeOnLaunch() {
+  try {
+    if (sessionStorage.getItem("clipmint.welcomed")) return;
+    sessionStorage.setItem("clipmint.welcomed", "1");
+  } catch (_) { /* no storage: show it, as before */ }
+  openWelcome();
+}
+welcomeOnLaunch();
 
 // ---------------------------------------------------------------- source
 
@@ -1809,16 +2614,106 @@ $("pauseBtn").onclick = async () => {
   }
 };
 
+// Stop: end the run now. What it made is kept, and the "didn't finish" bar
+// then offers to carry on or to delete it with its files.
+$("stopBtn").onclick = () => {
+  if (!jobId) return;
+  const id = jobId;
+  ask("Stop this run?",
+      "It ends now. The clips it already made and the download are kept, so you can carry on later — or delete the run and its files.",
+      async () => {
+        $("stopBtn").disabled = true;
+        try {
+          await api(`/api/jobs/${encodeURIComponent(id)}/stop`, json("POST", {}));
+          toast("Stopping…");
+        } catch (e) {
+          toast(e.message, true);
+        } finally {
+          $("stopBtn").disabled = false;
+        }
+      });
+};
+
+// Shut down when done: the server holds the choice for this session of the
+// app, and is the one that knows whether a shutdown is counting down now.
+function renderPower(d) {
+  if (!d) return;
+  $("powerOff").checked = !!d.when_done;
+  $("powerKeep").classList.toggle("hidden", !d.pending);
+  $("powerHint").textContent = d.pending
+    ? `Shutting down within ${d.grace} seconds.`
+    : d.when_done ? "Saves everything first. You get a one-minute warning." : "";
+}
+
+async function loadPower() {
+  try { renderPower(await api("/api/power-off")); } catch (e) { /* not fatal */ }
+}
+
+$("powerOff").onchange = async () => {
+  try {
+    renderPower(await api("/api/power-off", json("POST", { on: $("powerOff").checked })));
+  } catch (e) {
+    toast(e.message, true);
+    loadPower();
+  }
+};
+
+$("powerKeep").onclick = async () => {
+  try {
+    renderPower(await api("/api/power-off/cancel", json("POST", {})));
+    toast("Shutdown cancelled - the computer stays on.");
+  } catch (e) {
+    toast(e.message, true);
+  }
+};
+
+loadPower();
+
+let lastLive = false;
+let stoppedId = null;
+function stopped(s) {
+  if (stoppedId === s.id) return;
+  stoppedId = s.id;
+  if (es) { es.close(); es = null; }
+  $("go").disabled = !source;
+  $("go").textContent = "Generate shorts";
+  $("progress").classList.add("hidden");
+  setTimeout(() => loadbar(null), 600);
+  toast("Stopped.");
+  checkInterrupted();
+  loadLibrary();
+}
+
+// Delete a whole run and the files it left: clips, folder and the download.
+function deleteRun(id, what, after) {
+  ask("Delete this run and its files?",
+      `${what ? what + ": " : ""}its clips, its folder and the video it downloaded are deleted from this PC. A video you picked from your own files is left alone. This can't be undone.`,
+      async () => {
+        try {
+          const d = await api(`/api/jobs/${encodeURIComponent(id)}`, { method: "DELETE" });
+          const mb = Math.round((d.freed_bytes || 0) / 1e6);
+          toast(mb ? `Deleted. ${mb >= 1000 ? (mb / 1000).toFixed(1) + " GB" : mb + " MB"} freed.` : "Deleted.");
+          if (after) after();
+          loadLibrary();
+          if (typeof loadCleanup === "function") loadCleanup();
+        } catch (e) {
+          toast(e.message, true);
+        }
+      });
+}
+
 function setSource(src, name) {
   source = { source: src, name: name || src };
   $("srcName").textContent = source.name;
   $("srcTag").classList.remove("hidden");
   $("go").disabled = false;
   $("go").textContent = "Generate shorts";
+  showSrt(null);
 }
 
 function clearSource() {
   source = null;
+  showSrt(null);
   $("srcTag").classList.add("hidden");
   $("chanWrap").classList.add("hidden");
   $("go").disabled = true;
@@ -1876,6 +2771,52 @@ function renderChannel(videos) {
   });
 }
 
+// The subtitles going with the chosen video, or null for the offer to add some.
+function showSrt(d) {
+  $("srtRow").classList.toggle("hidden", !(source && source.file) || !!d);
+  $("srtTag").classList.toggle("hidden", !d);
+  $("srtWarn").classList.toggle("hidden", !(d && d.warning));
+  $("srtName").textContent = d ? d.name : "";
+  $("srtWarn").textContent = d && d.warning ? I18N.t(d.warning) : "";
+}
+
+async function uploadSrt(file) {
+  showErr("");
+  if (!source || !source.file) { showErr(I18N.t("Add the video file first, then its .srt.")); return; }
+  const video = source;
+  const fd = new FormData();
+  fd.append("source", video.source);
+  fd.append("file", file);
+  $("srtPick").disabled = true;
+  try {
+    const d = await api("/api/upload-srt", { method: "POST", body: fd });
+    if (source === video) showSrt(d);
+  } catch (e) {
+    showErr(I18N.t(e.message));
+  } finally {
+    $("srtPick").disabled = false;
+  }
+}
+
+async function removeSrt() {
+  if (!source) return;
+  try {
+    await api(`/api/upload-srt?source=${encodeURIComponent(source.source)}`, { method: "DELETE" });
+    showSrt(null);
+  } catch (e) {
+    showErr(I18N.t(e.message));
+  }
+}
+
+// A video, its subtitles, or both at once.
+async function takeFiles(list) {
+  const files = [...list];
+  const srt = files.find((f) => /\.srt$/i.test(f.name));
+  const video = files.find((f) => f !== srt);
+  if (video && !(await uploadFile(video))) return;
+  if (srt) await uploadSrt(srt);
+}
+
 async function uploadFile(file) {
   showErr("");
   const drop = $("drop");
@@ -1887,9 +2828,13 @@ async function uploadFile(file) {
   try {
     const d = await api("/api/upload", { method: "POST", body: fd });
     setSource(d.source, `${d.name} · ${fmtSize(d.size)}`);
+    source.file = true;
+    showSrt(null);
     $("chanWrap").classList.add("hidden");
+    return true;
   } catch (e) {
     showErr(e.message);
+    return false;
   } finally {
     drop.classList.remove("busy");
     big.textContent = "Drag a video here";
@@ -1898,15 +2843,18 @@ async function uploadFile(file) {
 
 $("drop").onclick = () => $("file").click();
 $("pickFile").onclick = () => $("file").click();
-$("file").onchange = (e) => e.target.files[0] && uploadFile(e.target.files[0]);
+// Emptied after each pick, or choosing the same file again does nothing.
+$("file").onchange = (e) => { const files = [...e.target.files]; e.target.value = ""; takeFiles(files); };
+$("srtPick").onclick = () => $("srtFile").click();
+$("srtFile").onchange = (e) => { const f = e.target.files[0]; e.target.value = ""; if (f) uploadSrt(f); };
+$("srtClear").onclick = removeSrt;
 
 ["dragenter", "dragover"].forEach((ev) =>
   $("drop").addEventListener(ev, (e) => { e.preventDefault(); $("drop").classList.add("over"); }));
 ["dragleave", "drop"].forEach((ev) =>
   $("drop").addEventListener(ev, (e) => { e.preventDefault(); $("drop").classList.remove("over"); }));
 $("drop").addEventListener("drop", (e) => {
-  const f = e.dataTransfer.files[0];
-  if (f) uploadFile(f);
+  takeFiles(e.dataTransfer.files);
 });
 
 $("load").onclick = loadUrl;
@@ -1922,6 +2870,12 @@ $("srcClear").onclick = clearSource;
 
 // ---------------------------------------------------------------- layout
 
+// A wide clip is only split when the webcam was marked by hand
+// (framing.can_split): neither panel would be tall enough for a face.
+function splitsInTwo(spec) {
+  return spec.layout === "stacked" && (spec.width <= spec.height || !!spec.cam_mark);
+}
+
 function drawPreview(spec, summary, notes, warning) {
   const maxH = 300, maxW = 250;
   const ratio = spec.width / spec.height;
@@ -1932,7 +2886,7 @@ function drawPreview(spec, summary, notes, warning) {
   frame.style.width = Math.round(w) + "px";
   frame.style.height = Math.round(h) + "px";
 
-  const stacked = spec.layout === "stacked";
+  const stacked = splitsInTwo(spec);
   const cam = $("pvCam");
   cam.style.display = stacked ? "flex" : "none";
   if (stacked) cam.style.height = Math.round(h * spec.cam_panel_fraction) + "px";
@@ -1940,7 +2894,7 @@ function drawPreview(spec, summary, notes, warning) {
   $("pvGame").textContent =
     spec.layout === "facetrack" ? "face-tracked crop"
     : spec.layout === "center" ? "centre crop"
-    : "gameplay";
+    : stacked ? "gameplay" : "whole picture";
 
   drawCaptionSample(spec, w, h);
 
@@ -1959,6 +2913,9 @@ function drawPreview(spec, summary, notes, warning) {
 
 // "" means the prompt decides, which is how this behaved before the toggle.
 let aspectChoice = "";
+// The spec the last preview came back with, for controls that need to know
+// what the words decided.
+let lastSpec = null;
 // Same for the kind of video: "" leaves it to the words, then to the ranker.
 let kindChoice = "";
 
@@ -1969,25 +2926,35 @@ let kindChoice = "";
 // nothing, and a slow one comes back as `reading` and is asked for again.
 let promptSeq = 0;        // bumped on every change to the prompt's text
 let modelSeq = -1;        // the change the model's reading on screen is for
+// Bumped on every preview request. Each click on a caption chip asks again,
+// and while the model reads the prompt an answer can take 15 seconds, so an
+// older answer can land after a newer click and put the old choice back on
+// screen: the section looked frozen (form #86). Only the newest answer counts.
+let previewSeq = 0;
 let readTimer = null;
 const READ_AFTER_MS = 1300;
 
 async function refreshPreview(useModel = true, tries = 0) {
   const seq = promptSeq;
+  const ask = ++previewSeq;
   const said = $("prompt").value.trim();
   if (useModel && said && modelSeq !== seq) drawReply("reading");
   if (!said) drawReply("");
   try {
     const d = await api("/api/layout/preview", json("POST", {
       prompt: $("prompt").value, use_llm: useModel, aspect_ratio: aspectChoice || null,
-      content_kind: kindChoice || null, ...editChoice,
+      content_kind: kindChoice || null, ...editChoice, ...countBody(),
     }));
     // A newer prompt, or the model's reading of this one, is already on its way.
     if (seq !== promptSeq || (!useModel && modelSeq === seq)) return;
+    // A newer request went out after this one, with the controls as they are now.
+    if (ask !== previewSeq) return;
     // Whatever the words decided wins, and the controls show it.
     editSaid = d.spec.edit_from_words || [];
     if (d.spec.quality) editSaid = [...editSaid, "quality"];
+    lastSpec = d.spec;
     drawEdit(d.spec);
+    drawCount(d.spec);
     drawQuality(d.spec);
     drawPreview(d.spec, d.summary, d.notes, d.warning);
     if (!useModel || !said) return;
@@ -2000,7 +2967,7 @@ async function refreshPreview(useModel = true, tries = 0) {
     drawReply(d.reply || "");
   } catch (_) {
     // The preview is cosmetic — never block on it.
-    if (useModel && seq === promptSeq) drawReply("");
+    if (useModel && seq === promptSeq && ask === previewSeq) drawReply("");
   }
 }
 
@@ -2038,16 +3005,25 @@ $("format").onchange = () => {
 // the pauses") the words win, for as long as they are in the prompt, and a
 // tag beside the control says so.
 
-const EDIT_KEY = "clipmint.edit";
+// Kept per channel profile (see profiles.py): each channel has its own look.
+// Main keeps the key it always had, so nothing set before profiles is lost.
+const PROFILE_ID = localStorage.getItem("clipmint.profile") || "main";
+const EDIT_KEY = PROFILE_ID === "main" ? "clipmint.edit" : `clipmint.edit.${PROFILE_ID}`;
 const EDIT_DEFAULT = { captions: "bold", caption_font: "", caption_color: "",
-                       caption_text_color: "", caption_position: "auto",
+                       caption_text_color: "", caption_position: "auto", caption_size: "m", caption_box: true,
                        cut_pauses: true, punch_ins: true,
-                       emoji: false, broll: false, logo: true };
+                       emoji: false, broll: false, logo: true, title_on_screen: false,
+                       hook_line: true, music: false, music_level: "medium", voice_boost: "off", action_zooms: false, sfx: false,
+                       reactions: false };
 const EDIT_BOXES = { cut_pauses: "edPauses", punch_ins: "edPunch",
-                     emoji: "edEmoji", broll: "edBroll", logo: "edLogo" };
+                     emoji: "edEmoji", broll: "edBroll", logo: "edLogo",
+                     title_on_screen: "edTitle", hook_line: "edHook", caption_box: "edBox",
+                     music: "edMusic", sfx: "edSfx", reactions: "edReact",
+                     action_zooms: "edAction" };
 let editChoice = loadEditChoice();   // what the controls were set to
 let editSaid = [];                   // the fields the prompt's words decided
 let pexelsReady = false;             // whether a Pexels key is on file
+let pixabayReady = false;            // whether a Pixabay key (the fallback) is
 
 function loadEditChoice() {
   try {
@@ -2078,6 +3054,9 @@ function drawEdit(shown) {
   for (const b of $("capPosBar").querySelectorAll("[data-pos]")) {
     b.classList.toggle("on", b.dataset.pos === (e.caption_position || "auto"));
   }
+  for (const b of $("capSizeBar").querySelectorAll("[data-size]")) {
+    b.classList.toggle("on", b.dataset.size === (e.caption_size || "m"));
+  }
   for (const bar of [$("capHiBar"), $("capTextBar")]) {
     const chosen = (e[bar.dataset.field] || "").toUpperCase();
     let matched = false;
@@ -2094,6 +3073,15 @@ function drawEdit(shown) {
     }
   }
   for (const [k, id] of Object.entries(EDIT_BOXES)) $(id).checked = !!e[k];
+  for (const b of $("musicLevelBar").querySelectorAll("[data-level]")) {
+    b.classList.toggle("on", b.dataset.level === (e.music_level || "medium"));
+  }
+  for (const b of $("voiceBoostBar").querySelectorAll("[data-boost]")) {
+    b.classList.toggle("on", b.dataset.boost === (e.voice_boost || "off"));
+  }
+  $("musicMore").classList.toggle("hidden", !e.music);
+  $("sfxMore").classList.toggle("hidden", !e.sfx);
+  $("reactMore").classList.toggle("hidden", !e.reactions);
   document.querySelectorAll("[data-said]").forEach((el) =>
     el.classList.toggle("hidden", !editSaid.includes(el.dataset.said)));
   drawBrollHint();
@@ -2101,7 +3089,7 @@ function drawEdit(shown) {
 }
 
 function drawBrollHint() {
-  $("brollHint").classList.toggle("hidden", !$("edBroll").checked || pexelsReady);
+  $("brollHint").classList.toggle("hidden", !$("edBroll").checked || pexelsReady || pixabayReady);
 }
 
 // A control the words have already decided can't be overruled by a click --
@@ -2138,6 +3126,10 @@ $("capFontBar").onclick = (ev) => {
 $("capPosBar").onclick = (ev) => {
   const btn = ev.target.closest("[data-pos]");
   if (btn) setCaptionLook("caption_position", btn.dataset.pos);
+};
+$("capSizeBar").onclick = (ev) => {
+  const btn = ev.target.closest("[data-size]");
+  if (btn) setCaptionLook("caption_size", btn.dataset.size);
 };
 for (const bar of [$("capHiBar"), $("capTextBar")]) {
   bar.onclick = (ev) => {
@@ -2194,6 +3186,215 @@ for (const [field, id] of Object.entries(EDIT_BOXES)) {
   };
 }
 
+// ---------------------------------------------------------------- looks
+//
+// "Give it an example video to copy": the server watches one and answers
+// with edit settings (style_match.py). They go straight onto the controls
+// above -- the same switches a person would flip -- and a look worth keeping
+// is saved by name, per channel profile, and put back with one click.
+
+const LOOKS_KEY = PROFILE_ID === "main" ? "clipmint.looks" : `clipmint.looks.${PROFILE_ID}`;
+let lookFound = null;       // the last example's answer
+
+const LOOK_NAMES = {
+  captions: (v) => v === "off" ? "No captions" : `${v[0].toUpperCase()}${v.slice(1)} captions`,
+  caption_font: (v) => v ? `${(captionFonts[v] || {}).label || v} font` : "",
+  caption_color: (v) => v ? `Spoken word in #${v}` : "",
+  caption_text_color: (v) => v ? `Other words in #${v}` : "",
+  caption_position: (v) => `Captions at the ${v}`,
+  caption_size: (v) => ({ s: "Small captions", m: "Medium captions", l: "Large captions", xl: "Huge captions" })[v] || "",
+  punch_ins: (v) => v ? "Punch-ins on" : "No punch-ins",
+  cut_pauses: (v) => v ? "Pauses cut" : "Pauses kept",
+  emoji: (v) => v ? "Emoji on" : "No emoji",
+  title_on_screen: (v) => v ? "Title across the top" : "No title on top",
+};
+
+function loadLooks() {
+  try { return JSON.parse(localStorage.getItem(LOOKS_KEY) || "[]") || []; } catch (_) { return []; }
+}
+
+function saveLooks(list) {
+  try { localStorage.setItem(LOOKS_KEY, JSON.stringify(list)); } catch (_) { /* a nicety */ }
+}
+
+function applyLook(settings) {
+  const skipped = [];
+  for (const [k, v] of Object.entries(settings || {})) {
+    if (!(k in EDIT_DEFAULT) || typeof v !== typeof EDIT_DEFAULT[k]) continue;
+    if (editSaid.includes(k)) { skipped.push(k); continue; }
+    editChoice[k] = v;
+  }
+  saveEditChoice();
+  drawEdit();
+  refreshPreview();
+  return skipped;
+}
+
+function drawLooks() {
+  const list = loadLooks();
+  const bar = $("lookSaved");
+  bar.classList.toggle("hidden", !list.length);
+  bar.innerHTML = list.map((l, i) =>
+    `<button class="chip" data-look="${i}" title="${esc(l.summary || "")}">${esc(l.name)}<span class="x" data-drop="${i}" title="Remove">&times;</span></button>`
+  ).join("");
+}
+
+$("lookSaved").onclick = (ev) => {
+  const list = loadLooks();
+  const drop = ev.target.closest("[data-drop]");
+  if (drop) {
+    list.splice(Number(drop.dataset.drop), 1);
+    saveLooks(list);
+    drawLooks();
+    return;
+  }
+  const chip = ev.target.closest("[data-look]");
+  if (!chip) return;
+  const look = list[Number(chip.dataset.look)];
+  if (!look) return;
+  applyLook(look.settings);
+  if (look.clip_seconds) setLength(look.clip_seconds, false);
+  toast(`${look.name} is on`);
+};
+
+function setLength(seconds, say = true) {
+  const p = $("prompt");
+  // The prompt already names a length: that is the person's call.
+  if (/\b\d+\s*(?:s|sec|secs|seconds?)\b/i.test(p.value)) {
+    if (say) toast("Your prompt already sets a length.");
+    return;
+  }
+  p.value = `${p.value.trim()}${p.value.trim() ? ", " : ""}around ${seconds} seconds each`;
+  p.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+async function matchLook(source) {
+  $("lookGo").disabled = true;
+  $("lookResult").classList.add("hidden");
+  const msg = $("lookMsg");
+  msg.textContent = I18N.t("Watching it. This takes a minute or two: a link downloads first, then a model looks at it.");
+  msg.classList.remove("hidden");
+  try {
+    lookFound = await api("/api/style/match", json("POST", { source }));
+  } catch (e) {
+    msg.textContent = e.message || "Could not watch that video.";
+    $("lookGo").disabled = false;
+    return;
+  }
+  $("lookGo").disabled = false;
+  const skipped = applyLook(lookFound.settings);
+  msg.textContent = lookFound.looked
+    ? I18N.t("Copied. The switches below now match it.")
+    : `Copied its pace and length. Its captions could not be read: ${lookFound.why_not || "no model that can see images is set up"}.`;
+  $("lookSummary").textContent = lookFound.summary || "";
+  $("lookList").innerHTML = Object.entries(lookFound.settings || {})
+    .map(([k, v]) => {
+      const name = LOOK_NAMES[k] ? LOOK_NAMES[k](v) : "";
+      if (!name) return "";
+      return `<li>${esc(name)}${skipped.includes(k) ? ` <em class="said">your words win</em>` : ""}</li>`;
+    }).join("");
+  const secs = lookFound.clip_seconds;
+  $("lookLength").classList.toggle("hidden", !secs);
+  $("lookLength").textContent = secs ? `Make my clips about ${secs}s too` : "";
+  $("lookName").value = "";
+  $("lookResult").classList.remove("hidden");
+}
+
+$("lookGo").onclick = () => {
+  const src = $("lookSrc").value.trim();
+  if (!src) { $("lookSrc").focus(); return; }
+  matchLook(src);
+};
+$("lookSrc").onkeydown = (ev) => { if (ev.key === "Enter") $("lookGo").click(); };
+$("lookFile").onclick = () => $("lookFileInput").click();
+$("lookFileInput").onchange = async () => {
+  const file = $("lookFileInput").files[0];
+  $("lookFileInput").value = "";
+  if (!file) return;
+  const fd = new FormData();
+  fd.append("file", file);
+  $("lookMsg").textContent = I18N.t("Reading the file…");
+  $("lookMsg").classList.remove("hidden");
+  try {
+    const d = await api("/api/upload", { method: "POST", body: fd });
+    $("lookSrc").value = file.name;
+    matchLook(d.source);
+  } catch (e) {
+    $("lookMsg").textContent = e.message || "Could not read that file.";
+  }
+};
+$("lookLength").onclick = () => { if (lookFound && lookFound.clip_seconds) setLength(lookFound.clip_seconds); };
+$("lookSave").onclick = () => {
+  if (!lookFound) return;
+  const name = $("lookName").value.trim() || `Look ${loadLooks().length + 1}`;
+  const list = loadLooks().filter((l) => l.name !== name);
+  list.push({ name, settings: lookFound.settings, summary: lookFound.summary,
+              clip_seconds: lookFound.clip_seconds || null });
+  saveLooks(list);
+  drawLooks();
+  toast(`Saved as ${name}`);
+};
+drawLooks();
+
+$("voiceBoostBar").onclick = (ev) => {
+  const btn = ev.target.closest("[data-boost]");
+  if (btn) setCaptionLook("voice_boost", btn.dataset.boost);
+};
+$("musicLevelBar").onclick = (ev) => {
+  const btn = ev.target.closest("[data-level]");
+  if (btn) setCaptionLook("music_level", btn.dataset.level);
+};
+
+// What is in the music and sounds folders. Read again whenever the window
+// comes back into focus: the files are added in Explorer or Finder, outside
+// the app, and the count should be right when the person returns.
+let soundState = { music: [], sounds: [] };
+
+function drawSound() {
+  $("musicCount").textContent = String((soundState.music || []).length);
+  $("sfxCount").textContent = String((soundState.sounds || []).length);
+  $("musicCount").title = (soundState.music || []).join("\n");
+  $("sfxCount").title = (soundState.sounds || []).join("\n");
+}
+
+async function loadSound() {
+  try { soundState = await api("/api/sound"); } catch (_) { return; }
+  drawSound();
+}
+
+async function openSoundFolder(which) {
+  try {
+    soundState = await api("/api/sound/open", json("POST", { which }));
+    drawSound();
+  } catch (e) { toast(e.message || "Could not open the folder."); }
+}
+
+$("musicOpen").onclick = () => openSoundFolder("music");
+$("sfxOpen").onclick = () => openSoundFolder("sounds");
+window.addEventListener("focus", loadSound);
+loadSound();
+
+// The reaction library (reactions.py): one subfolder per mood.
+let reactionState = { tags: [], count: 0 };
+
+async function loadReactions() {
+  try { reactionState = await api("/api/reactions"); } catch (_) { return reactionState; }
+  $("reactCount").textContent = String(reactionState.count || 0);
+  $("reactCount").title = (reactionState.tags || []).map((t) => `${t.tag}: ${t.files.length}`).join("\n");
+  return reactionState;
+}
+
+async function openReactions() {
+  try {
+    reactionState = await api("/api/reactions/open", json("POST", {}));
+    $("reactCount").textContent = String(reactionState.count || 0);
+  } catch (e) { toast(e.message || "Could not open the folder."); }
+}
+
+$("reactOpen").onclick = openReactions;
+window.addEventListener("focus", loadReactions);
+loadReactions();
+
 $("brollKey").onclick = () => {
   openDrawer();
   setTimeout(() => $("pexelsKey").focus(), 300);
@@ -2231,7 +3432,7 @@ function isDark(hex) {
 function captionHeight(spec) {
   if (spec.caption_position === "top") return 0.27;
   if (spec.caption_position === "middle") return 0.5;
-  if (spec.layout === "stacked" && spec.caption_position !== "bottom") {
+  if (splitsInTwo(spec) && spec.caption_position !== "bottom") {
     return Math.max(0.2, Math.min(0.8, spec.cam_panel_fraction));
   }
   if (spec.aspect_ratio === "16:9") return 0.82;
@@ -2309,11 +3510,14 @@ function drawCaptionSample(spec, w, h) {
   const sample = CAPTION_SAMPLE[spec.captions];
   cap.className = `pv-cap cap-${spec.captions || "off"}${sample ? "" : " hidden"}`;
   if (!sample) return;
+  cap.classList.toggle("no-box", spec.caption_box === false);
   cap.innerHTML = sample.html;
   cap.style.top = `${captionHeight(spec) * 100}%`;
   const face = captionFonts[spec.caption_font];
-  const size = face ? sample.size * captionFit(sample.face, face, !sample.lower) * face.em
-    : sample.size * sample.face.em;
+  // captions.SIZES, over the style's own size.
+  const scale = { s: 0.8, m: 1.0, l: 1.2, xl: 1.4 }[spec.caption_size] || 1.0;
+  const size = scale * (face ? sample.size * captionFit(sample.face, face, !sample.lower) * face.em
+    : sample.size * sample.face.em);
   cap.style.fontFamily = face ? `"CMF ${spec.caption_font}", sans-serif` : "";
   cap.style.fontSize = `${Math.max(7, Math.round(Math.min(w, h) * size))}px`;
   cap.style.color = spec.caption_text_color ? `#${spec.caption_text_color}` : "";
@@ -2323,32 +3527,42 @@ function drawCaptionSample(spec, w, h) {
 
 function drawPexels() {
   $("pexelsInfo").innerHTML =
-    `<div><span>Pexels key</span><b>${pexelsReady ? "saved" : "not set"}</b></div>`;
+    `<div><span>Pexels key</span><b>${pexelsReady ? "saved" : "not set"}</b></div>` +
+    `<div><span>Pixabay key</span><b>${pixabayReady ? "saved" : "not set"}</b></div>`;
   drawBrollHint();
 }
 
-$("pexelsSave").onclick = async () => {
-  const key = $("pexelsKey").value.trim();
-  const msg = $("pexelsMsg"), btn = $("pexelsSave");
-  if (!key && !pexelsReady) {
-    msg.innerHTML = `<div class="err">Paste a Pexels key first.</div>`;
-    return;
-  }
-  btn.disabled = true;
-  try {
-    const d = await api("/api/settings/pexels", json("POST", { api_key: key }));
-    pexelsReady = !!d.pexels;
-    $("pexelsKey").value = "";
-    msg.innerHTML = `<div class="ok-box">${pexelsReady
-      ? "Saved. Tick B-roll under Render to use it."
-      : "Removed. B-roll is off until a key is added again."}</div>`;
-    drawPexels();
-  } catch (e) {
-    msg.innerHTML = `<div class="err">${esc(e.message)}</div>`;
-  } finally {
-    btn.disabled = false;
-  }
-};
+// One handler per library: same save, same "empty removes it".
+function stockKeySaver(id, name) {
+  return async () => {
+    const key = $(id + "Key").value.trim();
+    const msg = $(id + "Msg"), btn = $(id + "Save");
+    const had = id === "pexels" ? pexelsReady : pixabayReady;
+    if (!key && !had) {
+      msg.innerHTML = `<div class="err">Paste a ${name} key first.</div>`;
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const d = await api(`/api/settings/${id}`, json("POST", { api_key: key }));
+      if (id === "pexels") pexelsReady = !!d.pexels; else pixabayReady = !!d.pixabay;
+      const now = id === "pexels" ? pexelsReady : pixabayReady;
+      $(id + "Key").value = "";
+      msg.innerHTML = `<div class="ok-box">${now
+        ? "Saved. Tick B-roll under Render to use it."
+        : (pexelsReady || pixabayReady)
+          ? "Removed. B-roll uses the other key."
+          : "Removed. B-roll is off until a key is added again."}</div>`;
+      drawPexels();
+    } catch (e) {
+      msg.innerHTML = `<div class="err">${esc(e.message)}</div>`;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+$("pexelsSave").onclick = stockKeySaver("pexels", "Pexels");
+$("pixabaySave").onclick = stockKeySaver("pixabay", "Pixabay");
 
 drawEdit();
 loadBrand();
@@ -2369,6 +3583,62 @@ $("kindBar").onclick = (e) => {
   for (const b of $("kindBar").querySelectorAll(".chip")) b.classList.toggle("on", b === btn);
   refreshPreview();
 };
+
+// How many clips: "auto", or a number 1-100. Remembered per machine, like
+// the edit: someone who posts three a day wants the same count every run.
+const COUNT_KEY = "clipmint.count";
+let countChoice = (() => {
+  try {
+    const v = localStorage.getItem(COUNT_KEY);
+    if (v === "auto") return "auto";
+    const n = parseInt(v, 10);
+    return n >= 1 && n <= 100 ? n : 10;
+  } catch (_) { return 10; }
+})();
+
+function countBody() {
+  return countChoice === "auto" ? { auto_clips: true } : { num_clips: countChoice, auto_clips: false };
+}
+
+function drawCount(spec) {
+  const fromWords = !!(spec && spec.count_from_words);
+  const shown = fromWords ? spec.num_clips : countChoice;
+  let matched = false;
+  for (const b of $("countBar").querySelectorAll("[data-count]")) {
+    const on = String(shown) === b.dataset.count;
+    b.classList.toggle("on", on);
+    matched = matched || on;
+  }
+  const box = $("countNum");
+  box.classList.toggle("on", !matched);
+  if (!matched && document.activeElement !== box) box.value = shown;
+  if (matched && document.activeElement !== box) box.value = "";
+  document.querySelectorAll('[data-said="num_clips"]').forEach((el) =>
+    el.classList.toggle("hidden", !fromWords));
+}
+
+function setCount(value) {
+  if (lastSpec && lastSpec.count_from_words) {
+    toast("Your prompt sets how many. Change the words to change it.");
+    drawCount(lastSpec);
+    return;
+  }
+  countChoice = value;
+  try { localStorage.setItem(COUNT_KEY, String(value)); } catch (_) { /* a nicety */ }
+  drawCount();
+  refreshPreview();
+}
+
+$("countBar").onclick = (e) => {
+  const btn = e.target.closest("[data-count]");
+  if (!btn) return;
+  setCount(btn.dataset.count === "auto" ? "auto" : parseInt(btn.dataset.count, 10));
+};
+$("countNum").onchange = () => {
+  const n = Math.round(Number($("countNum").value));
+  if (n >= 1) setCount(Math.min(100, n));
+};
+drawCount();
 
 $("chips").innerHTML = EXAMPLES.map((e) =>
   `<button class="chip" data-t="${esc(e)}">${esc(e)}</button>`).join("");
@@ -2399,7 +3669,86 @@ function syncChips() {
 $("prompt").addEventListener("input", () => {
   syncChips();
   promptChanged();
+  drawPrompts();
 });
+
+// ---------------------------------------------------------------- saved prompts
+//
+// A prompt that worked is worth typing once (issue #39). Kept on this machine
+// per channel profile, newest first, and put back in the box with one click.
+
+const PROMPTS_KEY = PROFILE_ID === "main" ? "clipmint.prompts" : `clipmint.prompts.${PROFILE_ID}`;
+const PROMPTS_MAX = 12;
+
+// Shown until the first prompt is saved, so an empty box has somewhere to
+// start (issue #45). Each one uses only phrases the prompt reader is known to
+// understand (docs/captions-and-editing.md, section 6).
+const PROMPT_EXAMPLES = [
+  "5 funny moments, about 30 seconds each, comic captions",
+  "the clutch plays and big reactions, add sound effects",
+  "the best story moments, keep the pauses, no emoji",
+  "3 clips around 45 seconds, follow my face, title at the top",
+  "yellow captions at the top in bebas, add my logo, no music",
+];
+
+function loadPrompts() {
+  try {
+    const list = JSON.parse(localStorage.getItem(PROMPTS_KEY) || "[]");
+    return Array.isArray(list) ? list.filter((p) => typeof p === "string" && p.trim()) : [];
+  } catch (_) { return []; }
+}
+
+function savePrompts(list) {
+  try { localStorage.setItem(PROMPTS_KEY, JSON.stringify(list)); } catch (_) { /* a nicety */ }
+}
+
+function drawPrompts() {
+  const list = loadPrompts();
+  const now = $("prompt").value.trim();
+  const bar = $("promptSaved");
+  if (!list.length) {
+    bar.classList.remove("hidden");
+    bar.innerHTML = `<span class="try">${esc(I18N.t("Try one:"))}</span>`
+      + PROMPT_EXAMPLES.map((p, i) =>
+        `<button class="chip ex${p === now ? " on" : ""}" data-example="${i}" title="${esc(p)}">${esc(p)}</button>`).join("");
+  } else bar.innerHTML = list.map((p, i) => {
+    const short = p.length > 42 ? `${p.slice(0, 40).trim()}…` : p;
+    return `<button class="chip${p === now ? " on" : ""}" data-prompt="${i}" title="${esc(p)}">${esc(short)}<span class="x" data-drop="${i}" title="${esc(I18N.t("Remove"))}">&times;</span></button>`;
+  }).join("");
+  const save = $("promptSave");
+  save.disabled = !now || list.includes(now);
+  save.textContent = I18N.t(now && list.includes(now) ? "Saved" : "Save this prompt");
+}
+
+$("promptSave").onclick = () => {
+  const now = $("prompt").value.trim();
+  if (!now) return;
+  const list = [now, ...loadPrompts().filter((p) => p !== now)].slice(0, PROMPTS_MAX);
+  savePrompts(list);
+  drawPrompts();
+  toast("Prompt saved. It's under the box next time.");
+};
+
+$("promptSaved").onclick = (ev) => {
+  const list = loadPrompts();
+  const drop = ev.target.closest("[data-drop]");
+  if (drop) {
+    list.splice(Number(drop.dataset.drop), 1);
+    savePrompts(list);
+    drawPrompts();
+    return;
+  }
+  const ex = ev.target.closest("[data-example]");
+  const chip = ev.target.closest("[data-prompt]");
+  const text = ex ? PROMPT_EXAMPLES[Number(ex.dataset.example)]
+    : chip && list[Number(chip.dataset.prompt)];
+  if (!text) return;
+  const p = $("prompt");
+  p.value = text;
+  p.dispatchEvent(new Event("input", { bubbles: true }));
+};
+
+drawPrompts();
 
 // ---------------------------------------------------------------- run
 
@@ -2424,12 +3773,22 @@ async function run() {
       aspect_ratio: aspectChoice || null,
       content_kind: kindChoice || null,
       hook_replay: $("hookReplay").checked,
+      captions_only: $("capOnly").checked,
       ...editChoice,
+      ...countBody(),
     }));
   } catch (e) {
-    showErr(e.message);
     $("go").disabled = false;
     $("go").textContent = "Generate shorts";
+    // Nothing started, so there is no progress to show: left up, the panel
+    // sat there saying "Queued 0%" under an error about a run that never was.
+    $("progress").classList.add("hidden");
+    if (e.status === NO_KEY) {
+      needKey();
+    } else {
+      showErr(e.message);
+      $("srcErr").scrollIntoView({ behavior: "smooth", block: "center" });
+    }
     return;
   }
 
@@ -2442,13 +3801,35 @@ function follow(id) {
   jobId = id;
   finished = null;
   $("retryRow").classList.add("hidden");
+  if ($("fbStrip").parentNode === $("fbFail")) { askPlace(false); showFeedbackStrip(); }
+  listen(id, 0);
+}
+
+// The stream drops when the job ends, and one direct read picks up the last
+// word. It also drops when the PC sleeps or the connection blips, with the
+// run still going -- and a page that stopped listening there sat on a frozen
+// bar for the rest of a render that was working fine. So a run the direct
+// read says is still live is listened to again.
+function listen(id, misses) {
   if (es) es.close();
-  es = new EventSource(`/api/jobs/${id}/stream`);
-  es.onmessage = (ev) => onUpdate(JSON.parse(ev.data));
-  es.onerror = () => {
-    // The stream drops when the job ends; fall back to one direct read.
-    es.close();
-    fetch(`/api/jobs/${id}`).then((r) => r.json()).then(onUpdate).catch(() => {});
+  const stream = new EventSource(`/api/jobs/${id}/stream`);
+  es = stream;
+  // finish() and stopped() null `es`, and a newer run replaces it, so
+  // `es === stream` is "nobody has moved on from this run yet".
+  const again = (n, wait) => setTimeout(() => { if (es === stream) listen(id, n); }, wait);
+  stream.onmessage = (ev) => { misses = 0; onUpdate(JSON.parse(ev.data)); };
+  stream.onerror = () => {
+    stream.close();
+    fetch(`/api/jobs/${id}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((s) => {
+        if (!s || es !== stream) return;
+        onUpdate(s);
+        if (["running", "queued"].includes(s.status)) again(0, 2000);
+      })
+      // The server itself did not answer. Worth a few more tries -- it may be
+      // waking up with the PC -- but not forever against one that has gone.
+      .catch(() => { if (misses < 30) again(misses + 1, 4000); });
   };
 }
 
@@ -2469,6 +3850,43 @@ function offerRetry(s, made) {
     : `${failed} clip${failed > 1 ? "s" : ""} did not render. Only ${
         failed > 1 ? "those are" : "that one is"} rendered again.`;
   $("retryBtn").onclick = () => retryRun(s.id, mode === "clips");
+  // A run stopped by a spent quota, an empty balance, or a refused or missing
+  // key: the fix is another key, so the box for one is right here rather than
+  // three screens into Settings.
+  const keyTrouble = mode === "run" && KEY_TROUBLE.test(String(s.error || ""));
+  $("keyFix").classList.toggle("hidden", !keyTrouble);
+  $("keyFixMsg").textContent = "";
+  $("keyFixGo").onclick = () => addKeyAndRetry(s.id);
+}
+
+// Paid services say "credit balance is too low" or "Insufficient Balance" (402)
+// rather than quota, and a missing key is named the way settings spell it:
+// GEMINI_API_KEY.
+const KEY_TROUBLE = /quota|per day|rate.?limit|resource.?exhausted|429|api[ _-]key|ran out|credit balance|insufficient.(?:balance|credit|funds)|(?:code: |\()402\b/i;
+
+async function addKeyAndRetry(id) {
+  const key = $("keyFixInput").value.trim();
+  if (!key) { $("keyFixInput").focus(); return; }
+  $("keyFixGo").disabled = true;
+  try {
+    const d = await api("/api/settings/any-key", json("POST", { key }));
+    $("keyFixInput").value = "";
+    const said = {
+      main: `Saved as your ${d.label} key.`,
+      spare: `Added as a spare ${d.label} key. ${d.spares} spare${d.spares === 1 ? "" : "s"} now.`,
+      fallback: `Saved your ${d.label} key. It takes over when the others run out.`,
+      replaced: `Replaced your ${d.label} key.`,
+      already: `That ${d.label} key is already saved. Trying again anyway.`,
+    }[d.role] || "Saved.";
+    $("keyFixMsg").textContent = said;
+    $("keyFix").classList.add("hidden");
+    toast(said);
+    await retryRun(id, false);
+  } catch (e) {
+    $("keyFixMsg").textContent = e.message;
+  } finally {
+    $("keyFixGo").disabled = false;
+  }
 }
 
 async function retryRun(id, clipsOnly) {
@@ -2482,7 +3900,8 @@ async function retryRun(id, clipsOnly) {
     $("progress").classList.remove("hidden");
     follow(id);
   } catch (e) {
-    showErr(e.message);
+    if (e.status === NO_KEY) needKey();
+    else showErr(e.message);
   } finally {
     $("retryBtn").disabled = false;
   }
@@ -2493,6 +3912,15 @@ function onUpdate(s) {
   // the button has to agree with what the worker is actually doing.
   if (s.paused !== undefined && s.paused !== paused) renderPauseState(s.paused);
   $("pauseBtn").classList.toggle("hidden", s.status !== "running");
+  $("stopBtn").classList.toggle("hidden", !["running", "queued"].includes(s.status));
+  // A run that has just ended may have started the shutdown countdown.
+  const live = ["running", "queued"].includes(s.status);
+  if (lastLive && !live) setTimeout(loadPower, 800);
+  lastLive = live;
+  // The spinner says "still working". Once the run has ended -- done, failed
+  // or stopped -- it has to stop with it, or "3 clip(s) ready" at 100% reads
+  // as a run that is somehow still going.
+  $("progress").classList.toggle("ended", !["running", "queued"].includes(s.status));
   $("stageLabel").textContent = s.message || s.stage_label;
   $("pct").textContent = Math.round(s.progress * 100) + "%";
   $("barFill").style.transform = `scaleX(${Math.max(0, Math.min(1, s.progress))})`;
@@ -2517,6 +3945,7 @@ function onUpdate(s) {
     if (stuck) el.scrollTop = el.scrollHeight;
   }
   if (s.status === "done" || s.status === "error") { renderPauseState(false); finish(s); }
+  if (s.status === "interrupted") { renderPauseState(false); stopped(s); }
 }
 
 // ---------------------------------------------------------------- the clock
@@ -2586,10 +4015,12 @@ async function checkInterrupted() {
       </div>
       <div class="rb-act">
         <button class="btn primary sm" id="rbGo">Resume</button>
+        <button class="btn ghost sm" id="rbDel"><svg><use href="#i-trash"/></svg>Delete it</button>
         <button class="btn ghost sm" id="rbNo">Dismiss</button>
       </div>`;
     bar.classList.remove("hidden");
     $("rbNo").onclick = () => bar.classList.add("hidden");
+    $("rbDel").onclick = () => deleteRun(j.id, what, () => checkInterrupted());
     $("rbGo").onclick = async () => {
       $("rbGo").disabled = true;
       try {
@@ -2601,7 +4032,8 @@ async function checkInterrupted() {
         $("progress").scrollIntoView({ behavior: "smooth", block: "center" });
         follow(j.id);
       } catch (e) {
-        showErr(e.message);
+        if (e.status === NO_KEY) needKey();
+        else showErr(e.message);
         $("rbGo").disabled = false;
       }
     };
@@ -2629,6 +4061,7 @@ async function finish(s) {
   offerRetry(s, made);
   if (s.error && !made) {
     showErr(s.error);
+    askAboutFailure(s.error);
     return;
   }
 
@@ -2636,12 +4069,15 @@ async function finish(s) {
   // clips land at the top of everything already made.
   await loadLibrary();
   if (!made) return;
+  feedbackCountRun();
 
   $("results").scrollIntoView({ behavior: "smooth", block: "start" });
   // The whole point of the wait: show the best clip playing, straight away.
   const first = clips.findIndex((c) => c.job_id === s.id);
   setTimeout(() => openMini(first > -1 ? first : 0), 700);
   toast(`${made} clip${made > 1 ? "s" : ""} ready, ranked best first — open one for its title and tags.`);
+  // After the mini player is up, so the first thing they see is their clip.
+  setTimeout(openSubscribe, 1800);
 }
 
 // ---------------------------------------------------------------- results
@@ -2651,6 +4087,9 @@ async function loadLibrary() {
   try {
     const d = await api("/api/library");
     runs = d.runs || [];
+    // Clips made before this version count as having used the app, so the
+    // strip shows for people who installed long before it existed.
+    if (runs.length) feedbackHadClips();
   } catch (_) {
     runs = [];
   }
@@ -2747,7 +4186,29 @@ function editFlags(c) {
   if (e.captions && e.captions !== "off") out.push("captions");
   if (e.removed_seconds) out.push(`−${Number(e.removed_seconds).toFixed(1)}s`);
   if ((e.broll || []).length) out.push("B-roll");
-  return out.map((f) => `<span>${esc(f)}</span>`).join("");
+  return out;
+}
+
+// The chips along the bottom of a card, most important first. They share one
+// row with the duration, and any that don't fit drop off the end whole, so
+// the order is the priority: what needs fixing, how it did, what it's filed
+// under, then what the edit did. Hovering the row lists all of them.
+function cardFlags(c, seo, filed) {
+  const f = [];
+  if (!seo) f.push({ text: "no title yet", cls: "need" });
+  if (c.performance) {
+    f.push({ text: `${fmtViews(c.performance.views)} ${I18N.t("views")}`, cls: "views" });
+  } else if (c.youtube) {
+    f.push({ text: "on YouTube" });
+  }
+  if (filed) f.push({ text: filed, cls: "subj" });
+  if (c.muted) f.push({ text: "muted" });
+  if (c.edited) f.push({ text: "trimmed" });
+  editFlags(c).forEach((text) => f.push({ text }));
+  if (c.saved_to) f.push({ text: "saved" });
+  if (!f.length) return "";
+  return `<div class="flag" title="${esc(f.map((x) => x.text).join(" · "))}">${
+    f.map((x) => `<span${x.cls ? ` class="${x.cls}"` : ""}>${esc(x.text)}</span>`).join("")}</div>`;
 }
 
 function clipCard(c) {
@@ -2769,16 +4230,9 @@ function clipCard(c) {
         <span class="rank">${rank ? `#${esc(rank)}` : ""}${
           c.score != null ? `<i class="${card ? `g-${esc(card.grade.key)}` : ""}"
             title="${card ? esc(card.grade.label) : ""}">★ ${esc(c.score)}</i>` : ""}</span>
-        <span class="dur">${c.duration != null ? clock(c.duration) : ""}</span>
-        <div class="flag">
-          ${c.edited ? `<span>trimmed</span>` : ""}
-          ${editFlags(c)}
-          ${c.muted ? `<span>muted</span>` : ""}
-          ${c.performance ? `<span class="views" title="${esc(I18N.t("Views on YouTube"))}">${fmtViews(c.performance.views)} ${esc(I18N.t("views"))}</span>`
-            : c.youtube ? `<span>on YouTube</span>` : ""}
-          ${c.saved_to ? `<span>saved</span>` : ""}
-          ${!seo ? `<span class="need">no title yet</span>` : ""}
-          ${filed ? `<span class="subj">${esc(filed)}</span>` : ""}
+        <div class="tbar">
+          ${cardFlags(c, seo, filed)}
+          <span class="dur">${c.duration != null ? clock(c.duration) : ""}</span>
         </div>
       </div>
       <div class="ct">${esc(title)}</div>
@@ -2788,6 +4242,7 @@ function clipCard(c) {
       <div class="cq">
         ${seo ? `<button class="qbtn" data-copy="title" data-i="${i}">Copy title</button>
         <button class="qbtn" data-copy="tags" data-i="${i}">Copy tags</button>` : ""}
+        ${seo && seo.description ? `<button class="qbtn" data-copy="description" data-i="${i}">Copy description</button>` : ""}
         <button class="qbtn" data-show="${i}"
           title="${esc(c.path || c.file || "")}">Show file</button>
       </div>
@@ -2836,6 +4291,10 @@ function renderClips() {
             <button class="btn ghost sm" data-openrun="${esc(r.id)}"
               title="${esc(r.shorts_dir || "")}">
               <svg><use href="#i-folder"/></svg>Folder</button>
+            ${["running", "queued"].includes(r.status) ? "" : `
+            <button class="btn ghost sm" data-delrun="${esc(r.id)}"
+              title="Delete this run: its clips, its folder and the video it downloaded">
+              <svg><use href="#i-trash"/></svg>Delete</button>`}
           </div>
         </div>
         <div class="clips">${cards}</div>
@@ -2868,8 +4327,9 @@ function renderClips() {
       const c = clips[+b.dataset.i];
       const seo = (c && c.seo) || {};
       const what = b.dataset.copy;
-      copy(what === "title" ? seo.title : (seo.tags || []).join(", "),
-           what === "title" ? "Title copied" : "Tags copied");
+      if (what === "title") copy(seo.title, "Title copied");
+      else if (what === "description") copy(seo.description, "Description copied");
+      else copy((seo.tags || []).join(", "), "Tags copied");
     };
   });
   $("clips").querySelectorAll("[data-show]").forEach((b) => {
@@ -2880,6 +4340,10 @@ function renderClips() {
   });
   $("clips").querySelectorAll("[data-seorun]").forEach((b) => {
     b.onclick = () => writeSeoForRun(b.dataset.seorun, b, +b.dataset.missing === 0);
+  });
+  $("clips").querySelectorAll("[data-delrun]").forEach((b) => {
+    const r = runs.find((x) => x.id === b.dataset.delrun) || {};
+    b.onclick = () => deleteRun(b.dataset.delrun, r.source_title || "");
   });
   $("clips").querySelectorAll("[data-openrun]").forEach((b) => {
     b.onclick = async () => {
@@ -2978,6 +4442,10 @@ function openPlayer(i) {
   closeFrame();
   $("pCapBtn").classList.toggle("hidden", !canFixCaptions(c));
   $("pFrameBtn").classList.toggle("hidden", !canFrame(c));
+  $("pTextBtn").classList.toggle("hidden", !canFrame(c));
+  $("pReactBtn").classList.toggle("hidden", !canFrame(c));
+  $("pZoomBtn").classList.toggle("hidden", !canFrame(c));
+  $("player").classList.remove("text-on", "react-on", "zoom-on");
   renderSeo();
   setMuteIcon();
   vid.play().catch(() => {});
@@ -3016,9 +4484,10 @@ function editSummary(c) {
 
 function closePlayer() {
   body.classList.remove("player-on");
-  $("player").classList.remove("trim-on", "seo-on", "cap-on");
+  $("player").classList.remove("trim-on", "seo-on", "cap-on", "text-on", "react-on", "zoom-on");
   closeFrame();
   vid.pause();
+  feedbackMaybeAsk();
 }
 $("pClose").onclick = closePlayer;
 $("player").addEventListener("click", (e) => { if (e.target === $("player")) closePlayer(); });
@@ -3073,6 +4542,25 @@ $("pScrub").addEventListener("pointerdown", (e) => {
 
 document.addEventListener("keydown", (e) => {
   if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+  // A question on screen is answered before anything behind it hears a key:
+  // Esc on "Delete this clip?" used to close the player and leave the
+  // question hanging over the page, and T or C opened panels underneath it.
+  if (!$("confirm").classList.contains("hidden")) {
+    if (e.key === "Escape") closeAsk();
+    return;
+  }
+  if (!$("bulk").classList.contains("hidden")) {
+    if (e.key === "Escape") closeBulk();
+    return;
+  }
+  if (!$("feedback").classList.contains("hidden")) {
+    if (e.key === "Escape") closeFeedback();
+    return;
+  }
+  if (!$("subscribe").classList.contains("hidden")) {
+    if (e.key === "Escape") closeSubscribe();
+    return;
+  }
   if (body.classList.contains("welcome-on")) {
     if (e.key === "Escape") closeWelcome();
     return;
@@ -3088,6 +4576,9 @@ document.addEventListener("keydown", (e) => {
   else if (k === "t") { toggleTrim(); }
   else if (k === "c") { toggleCaptions(); }
   else if (k === "r") { toggleFrame(); }
+  else if (k === "w") { toggleText(); }
+  else if (k === "e") { toggleReaction(); }
+  else if (k === "z") { toggleZoom(); }
   else if (k === "b") { toggleSeo(); }
   else if (k === "f") { showClipFile(clips[cur]); }
   else if (e.key === "ArrowRight") { vid.currentTime = Math.min(vid.duration || 0, vid.currentTime + 2); }
@@ -3133,6 +4624,109 @@ function optionList(label, key, options, current, field) {
           <b>${esc(o.score)}</b><span class="topt-text">${esc(o[field])}</span><i>${esc(o.angle || "")}</i>
         </button>`).join("")}</div>
     </div>`;
+}
+
+// ---------------------------------------------------------------- posting
+//
+// TikTok and Instagram cannot be posted to from here (webapp/post_plan.py says
+// why), so the app does everything but the last click: the caption copied,
+// the file shown, the upload page opened -- and, for later, a reminder.
+
+const POST_FIELDS = { instagram: ["sfIgCaption", "sfIgTags"], tiktok: ["sfTtCaption", "sfTtTags"] };
+const POST_NAMES = { instagram: "Instagram", tiktok: "TikTok" };
+
+function postKit(platform) {
+  const name = POST_NAMES[platform];
+  const later = platform === "tiktok"
+    ? "TikTok's own upload page can also schedule a post up to 10 days ahead."
+    : "";
+  return `<div class="postkit" data-kit="${platform}">
+      <div class="postkit-row">
+        <button class="btn primary" data-postnow="${platform}">Post it on ${esc(name)}</button>
+        <span class="sf-hint">Copies the caption and hashtags, shows the file, and opens ${esc(name)}. Drag the file in and paste.</span>
+      </div>
+      <div class="postkit-row">
+        <input type="datetime-local" data-planwhen="${platform}" aria-label="When to post it">
+        <button class="btn" data-plan="${platform}">Remind me then</button>
+      </div>
+      <p class="sf-hint">A desktop reminder at that time, while ClipMint is open. ${esc(later)}${
+        platform === "instagram" ? ` <button class="linkish" data-metaplanner>Schedule it in Meta Business Suite instead</button>` : ""}</p>
+      <ul class="plan-list" data-planlist="${platform}"></ul>
+    </div>`;
+}
+
+function postText(platform) {
+  const [capId, tagId] = POST_FIELDS[platform];
+  const caption = ($(capId) && $(capId).value || "").trim();
+  const tags = ($(tagId) && $(tagId).value || "").trim();
+  // A caption that already carries its hashtags does not get them twice.
+  const missing = tags.split(/\s+/).filter((t) => t && !caption.includes(t)).join(" ");
+  return missing ? `${caption}\n\n${missing}` : caption;
+}
+
+function drawPlans(box, items) {
+  for (const platform of Object.keys(POST_NAMES)) {
+    const ul = box.querySelector(`[data-planlist="${platform}"]`);
+    if (!ul) continue;
+    const mine = items.filter((i) => i.platform === platform);
+    ul.innerHTML = mine.map((i) => {
+      const when = new Date(i.at);
+      const past = when < new Date();
+      return `<li class="${past ? "past" : ""}">${esc(when.toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }))}${past ? ` <em>${esc(I18N.t("due"))}</em>` : ""} <button class="linkish" data-unplan="${esc(i.id)}">${esc(I18N.t("Remove"))}</button></li>`;
+    }).join("");
+  }
+}
+
+function wirePostKits(box, c) {
+  const job = jobOf(c);
+  const plans = () => api(`/api/post-plan?job=${encodeURIComponent(job)}&file=${encodeURIComponent(c.file)}`)
+    .then((d) => drawPlans(box, d.items || [])).catch(() => {});
+  plans();
+  box.querySelectorAll("[data-postnow]").forEach((b) => {
+    b.onclick = async () => {
+      const platform = b.dataset.postnow;
+      await copy(postText(platform), `Caption copied. Opening ${POST_NAMES[platform]}…`);
+      try {
+        await api(`/api/jobs/${encodeURIComponent(job)}/post-kit`,
+                  json("POST", { file: c.file, platform }));
+      } catch (e) { toast(e.message, true); }
+    };
+  });
+  box.querySelectorAll("[data-plan]").forEach((b) => {
+    const platform = b.dataset.plan;
+    const input = box.querySelector(`[data-planwhen="${platform}"]`);
+    if (input && !input.value) {
+      // Tomorrow at six in the evening, a common time to post.
+      const t = new Date(); t.setDate(t.getDate() + 1); t.setHours(18, 0, 0, 0);
+      input.value = new Date(t - t.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+    }
+    b.onclick = async () => {
+      const at = input && input.value ? new Date(input.value) : null;
+      if (!at || isNaN(at)) { toast("Pick a time first."); return; }
+      try {
+        const d = await api(`/api/jobs/${encodeURIComponent(job)}/post-plan`,
+                            json("POST", { file: c.file, platform, at: at.toISOString() }));
+        drawPlans(box, d.items || []);
+        toast(`I'll remind you to post it on ${POST_NAMES[platform]}.`);
+      } catch (e) { toast(e.message, true); }
+    };
+  });
+  box.querySelectorAll("[data-planlist]").forEach((ul) => {
+    ul.onclick = async (ev) => {
+      const btn = ev.target.closest("[data-unplan]");
+      if (!btn) return;
+      try { await api(`/api/post-plan/${encodeURIComponent(btn.dataset.unplan)}`, { method: "DELETE" }); }
+      catch (_) { /* already gone */ }
+      plans();
+    };
+  });
+  const meta = box.querySelector("[data-metaplanner]");
+  if (meta) {
+    meta.onclick = async () => {
+      await copy(postText("instagram"), "Caption copied. Opening Meta Business Suite…");
+      try { await api("/api/open-upload?what=meta-planner", { method: "POST" }); } catch (_) { /* a nicety */ }
+    };
+  }
 }
 
 function renderSeo() {
@@ -3215,6 +4809,7 @@ function renderSeo() {
                reels ? reels.cover_text : "", { count: 40 })
     + seoField("Alt text — Advanced settings, Accessibility", "sfIgAlt",
                reels ? reels.alt_text : "", { count: 100 })
+    + postKit("instagram")
     + `</div>`
 
     // ---- TikTok
@@ -3222,6 +4817,7 @@ function renderSeo() {
     + seoField("Caption — paste into TikTok", "sfTtCaption", tiktok ? tiktok.caption : "",
                { multiline: true, rows: 6, count: 4000 })
     + seoField("Hashtags", "sfTtTags", tiktok ? (tiktok.hashtags || []).join(" ") : "")
+    + postKit("tiktok")
     + `</div>`
 
     + socialNote
@@ -3239,6 +4835,7 @@ function renderSeo() {
   $("sfTtTags").value = tiktok ? (tiktok.hashtags || []).join(" ") : "";
   renderUploadBox();
   if (!ytu) loadYtu().then(renderUploadBox);
+  wirePostKits(box, c);
 
   box.querySelectorAll("[data-plat]").forEach((b) => {
     b.onclick = () => {
@@ -3579,8 +5176,8 @@ function toggleCaptions() {
   const c = clips[cur];
   if (!canFixCaptions(c)) return;
   $("capText").value = joinWords((c.caption_words || []).length ? c.caption_words : c.heard_words);
-  $("capMsg").innerHTML = "";
-  p.classList.remove("seo-on", "trim-on");
+  $("capFixMsg").innerHTML = "";
+  p.classList.remove("seo-on", "trim-on", "text-on", "react-on", "zoom-on");
   closeFrame();
   p.classList.add("cap-on");
 }
@@ -3596,7 +5193,7 @@ $("capApply").onclick = async () => {
   if (!canFixCaptions(c)) return;
   $("capApply").disabled = true;
   busy(true, "Burning the captions in again…");
-  $("capMsg").innerHTML = "";
+  $("capFixMsg").innerHTML = "";
   vid.pause();
   try {
     const updated = await api(
@@ -3610,7 +5207,7 @@ $("capApply").onclick = async () => {
     toast("Captions fixed.");
     $("player").classList.remove("cap-on");
   } catch (e) {
-    $("capMsg").innerHTML = `<div class="err">${esc(e.message)}</div>`;
+    $("capFixMsg").innerHTML = `<div class="err">${esc(e.message)}</div>`;
   } finally {
     busy(false);
     $("capApply").disabled = false;
@@ -3641,7 +5238,7 @@ async function toggleFrame() {
   if (p.classList.contains("frame-on")) { closeFrame(); return; }
   const c = clips[cur];
   if (!canFrame(c)) return;
-  p.classList.remove("seo-on", "trim-on", "cap-on");
+  p.classList.remove("seo-on", "trim-on", "cap-on", "text-on", "react-on", "zoom-on");
   p.classList.add("frame-on");
   $("frMsg").innerHTML = "";
   $("frNote").textContent = "";
@@ -3653,7 +5250,11 @@ async function toggleFrame() {
   try {
     const g = await api(frameUrl(c, "frame"));
     if (clips[cur] !== c || !p.classList.contains("frame-on")) return;
-    framer = { ...g, clip: c, moved: false, capMoved: false };
+    framer = { ...g, clip: c, moved: false, capMoved: false, camMoved: false,
+               mode: "game", mark: g.cam_mark ? { ...g.cam_mark } : null };
+    $("frModeBar").classList.toggle("hidden", !g.can_mark_cam);
+    $("frAll").checked = !!g.cam_mark_run;
+    setFrameMode(g.can_mark_cam && g.no_webcam ? "cam" : "game");
     $("frStage").style.aspectRatio = `${g.src_w} / ${g.src_h}`;
     $("frTime").value = 500;
     loadStill();
@@ -3675,11 +5276,37 @@ async function toggleFrame() {
 
 function frameNote(g, travels) {
   if (!travels) return I18N.t("This clip already shows the whole picture across. There is nothing to move, but the captions can go higher or lower.");
+  if (g.no_webcam) return I18N.t("No webcam was found in this clip, so it shows the game on its own. Draw a box around your webcam to put it back on top.");
   if (g.panel === "gameplay") return I18N.t("Your webcam is found automatically. This moves the part of the game shown under it.");
   if (g.manual) return I18N.t("Placed by hand. Back to automatic hands it back to the app.");
   if (g.moving) return I18N.t("Right now the frame follows the face, or whoever is talking. Placing it holds it still for the whole clip.");
   return "";
 }
+
+function setFrameMode(mode) {
+  if (!framer) return;
+  framer.mode = mode;
+  for (const b of $("frModeBar").querySelectorAll("[data-frmode]")) {
+    b.classList.toggle("on", b.dataset.frmode === mode);
+  }
+  const marking = mode === "cam";
+  $("frStage").classList.toggle("marking", marking);
+  $("frAllRow").classList.toggle("hidden", !marking);
+  if (marking) {
+    $("frNote").textContent = framer.mark
+      ? I18N.t("Your webcam, marked by hand. Draw again to move it.")
+      : I18N.t("Drag a box around your webcam overlay. It goes on top of the Short, the game under it.");
+  } else {
+    const travels = framer.win_w < framer.src_w || framer.win_h < framer.src_h;
+    $("frNote").textContent = frameNote(framer, travels);
+  }
+  drawFrame();
+}
+$("frModeBar").onclick = (e) => {
+  const b = e.target.closest("[data-frmode]");
+  if (b) setFrameMode(b.dataset.frmode);
+};
+$("frAll").onchange = () => { if (framer) { framer.camMoved = framer.camMoved || !!framer.mark; drawFrame(); } };
 
 function closeFrame() {
   $("player").classList.remove("frame-on");
@@ -3706,7 +5333,10 @@ function drawFrame() {
   box.top = `${(top / f.src_h) * 100}%`;
   box.width = `${(f.win_w / f.src_w) * 100}%`;
   box.height = `${(f.win_h / f.src_h) * 100}%`;
-  const cam = f.panel === "gameplay" ? f.cam : null;
+  // A marked webcam is in fractions of the source; a found one in pixels.
+  const cam = f.mark ? { x: f.mark.x * f.src_w, y: f.mark.y * f.src_h,
+                         w: f.mark.w * f.src_w, h: f.mark.h * f.src_h }
+    : (f.panel === "gameplay" ? f.cam : null);
   $("frCam").classList.toggle("hidden", !cam);
   if (cam) {
     Object.assign($("frCam").style, {
@@ -3714,7 +5344,7 @@ function drawFrame() {
       width: `${(cam.w / f.src_w) * 100}%`, height: `${(cam.h / f.src_h) * 100}%`,
     });
   }
-  $("frApply").disabled = !(f.moved || f.capMoved);
+  $("frApply").disabled = !(f.moved || f.capMoved || f.camMoved);
 }
 
 // Wherever the pointer goes, the middle of the box follows, kept inside.
@@ -3731,14 +5361,36 @@ function frameAt(e) {
   drawFrame();
 }
 
+// Marking the webcam: press at one corner, let go at the other.
+function stagePoint(e) {
+  const r = $("frStage").getBoundingClientRect();
+  return { x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)),
+           y: Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)) };
+}
+function markTo(e) {
+  const f = framer, a = f.markFrom, b = stagePoint(e);
+  f.mark = { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y),
+             w: Math.abs(b.x - a.x), h: Math.abs(b.y - a.y) };
+  f.camMoved = f.mark.w > 0.03 && f.mark.h > 0.03;
+  drawFrame();
+}
+
 $("frStage").addEventListener("pointerdown", (e) => {
-  if (!framer || $("frStage").classList.contains("fixed")) return;
+  if (!framer) return;
+  if (framer.mode === "cam") {
+    $("frStage").setPointerCapture(e.pointerId);
+    $("frStage").classList.add("drag");
+    framer.markFrom = stagePoint(e);
+    return;
+  }
+  if ($("frStage").classList.contains("fixed")) return;
   $("frStage").setPointerCapture(e.pointerId);
   $("frStage").classList.add("drag");
   frameAt(e);
 });
 $("frStage").addEventListener("pointermove", (e) => {
-  if ($("frStage").classList.contains("drag")) frameAt(e);
+  if (!$("frStage").classList.contains("drag") || !framer) return;
+  if (framer.mode === "cam") markTo(e); else frameAt(e);
 });
 ["pointerup", "pointercancel"].forEach((ev) =>
   $("frStage").addEventListener(ev, () => $("frStage").classList.remove("drag")));
@@ -3775,6 +5427,11 @@ async function sendFrame(body, doing, done) {
   try {
     const updated = await api(frameUrl(c, "frame"), json("PUT", body));
     patchClip(cur, updated);
+    // The rest of the run is being made again: show it like a retry.
+    if (updated.rerendering) {
+      $("progress").classList.remove("hidden");
+      follow(jobOf(c));
+    }
     vid.src = `${updated.url}?v=${Date.now()}`;
     $("pDownload").href = updated.url;
     $("pDownload").setAttribute("download", updated.file);
@@ -3798,14 +5455,466 @@ $("frApply").onclick = () => {
   if (f.moved || f.manual) { body.x = f.x; body.y = f.y; } else body.auto = true;
   if (f.capMoved) body.caption_y = Number($("frCapY").value) / 100;
   else if (!f.caption_set) body.caption_auto = true;
-  sendFrame(body, I18N.t("Framing it again from the source…"), I18N.t("Clip reframed."));
+  if (f.camMoved && f.mark) {
+    body.cam = f.mark;
+    body.cam_all = $("frAll").checked;
+  }
+  sendFrame(body, I18N.t("Framing it again from the source…"),
+            body.cam_all ? I18N.t("Clip reframed. The rest of the run is being made again with this webcam.")
+              : I18N.t("Clip reframed."));
 };
 $("frAuto").onclick = () => {
   if (!framer) return;
-  sendFrame({ auto: true, caption_auto: true },
+  sendFrame({ auto: true, caption_auto: true, cam_auto: true,
+              cam_all: !!(framer.cam_mark_run && $("frAll").checked) },
             I18N.t("Handing the framing back to the app…"), I18N.t("Back to automatic framing."));
 };
 $("pFrameBtn").onclick = toggleFrame;
+
+// ---------------------------------------------------------------- words on screen
+//
+// The hook line and the title are the model's writing burned into the
+// picture, and the upload's title box cannot fix a word in them. This puts
+// different words there, or none, and renders the clip again.
+
+let textMode = "hook";
+
+// Text boxes of the creator's own (issue #43). Times in the panel are the
+// player's, which count the cold open; the server keeps them on the edited
+// clip's own timeline, which starts after it.
+let txLayers = [];
+const TX_Y = [["Top", 0.08], ["High", 0.27], ["Middle", 0.5], ["Low", 0.73], ["Bottom", 0.92]];
+const TX_X = [["Left", 0.06], ["Centre", 0.5], ["Right", 0.94]];
+const TX_SIZE = [["Small", "s"], ["Medium", "m"], ["Large", "l"], ["Huge", "xl"]];
+
+function txOffset(c) { return Number((c && c.hook_replay_seconds) || 0); }
+function txNearest(list, v) {
+  let best = list[0];
+  for (const it of list) if (Math.abs(it[1] - v) < Math.abs(best[1] - v)) best = it;
+  return best[1];
+}
+function txRound(v) { return Math.round(v * 10) / 10; }
+
+function drawLayers() {
+  const fonts = Object.values(captionFonts);
+  const opt = (list, v) => list.map(([label, val]) =>
+    `<option value="${val}"${val === v ? " selected" : ""}>${esc(I18N.t(label))}</option>`).join("");
+  $("txLayers").innerHTML = txLayers.map((l, i) => `
+    <div class="tl" data-i="${i}">
+      <div class="tl-top">
+        <input type="text" class="tl-text" data-k="text" maxlength="90" value="${esc(l.text)}" placeholder="${esc(I18N.t("What it says"))}">
+        <button class="ibtn sm tl-del" data-del="${i}" title="${esc(I18N.t("Remove"))}"><svg><use href="#i-close"/></svg></button>
+      </div>
+      <div class="tl-row">
+        <select data-k="y">${opt(TX_Y, txNearest(TX_Y, l.y))}</select>
+        <select data-k="x">${opt(TX_X, txNearest(TX_X, l.x))}</select>
+        <select data-k="size">${opt(TX_SIZE, l.size)}</select>
+      </div>
+      <div class="tl-row">
+        <select data-k="font">${fonts.map((f) =>
+          `<option value="${f.value}"${f.value === l.font ? " selected" : ""}>${esc(f.label)}</option>`).join("")}</select>
+        <input type="color" data-k="color" value="#${l.color}" title="${esc(I18N.t("Colour"))}">
+      </div>
+      <div class="tl-row tl-time">
+        <span>${esc(I18N.t("From"))}</span>
+        <input type="number" data-k="start" min="0" step="0.1" value="${l.start}">
+        <button class="linkish" data-now="start">${esc(I18N.t("Now"))}</button>
+        <span>${esc(I18N.t("Until"))}</span>
+        <input type="number" data-k="end" min="0" step="0.1" value="${l.end == null ? "" : l.end}" placeholder="${esc(I18N.t("the end"))}">
+        <button class="linkish" data-now="end">${esc(I18N.t("Now"))}</button>
+      </div>
+    </div>`).join("");
+  $("txAllRow").classList.toggle("hidden", !txLayers.length || clips.length < 2);
+}
+
+function loadLayers(c) {
+  const off = txOffset(c);
+  txLayers = (c.text_layers || []).map((l) => ({
+    ...l,
+    start: txRound(Number(l.start || 0) + (Number(l.start || 0) > 0 ? off : 0)),
+    end: l.end == null ? null : txRound(Number(l.end) + off),
+  }));
+  $("txAll").checked = false;
+  drawLayers();
+}
+
+function layersForServer(c) {
+  const off = txOffset(c);
+  return txLayers.filter((l) => l.text.trim()).map((l) => ({
+    ...l,
+    start: Math.max(0, txRound(Number(l.start || 0) - off)),
+    end: l.end == null || l.end === "" ? null : Math.max(0, txRound(Number(l.end) - off)),
+  }));
+}
+
+$("txLayers").addEventListener("input", (e) => {
+  const row = e.target.closest(".tl");
+  const k = e.target.dataset.k;
+  if (!row || !k) return;
+  const l = txLayers[Number(row.dataset.i)];
+  let v = e.target.value;
+  if (k === "x" || k === "y") v = Number(v);
+  else if (k === "color") v = v.replace("#", "").toUpperCase();
+  else if (k === "start") v = Number(v) || 0;
+  else if (k === "end") v = v === "" ? null : Number(v);
+  l[k] = v;
+});
+$("txLayers").addEventListener("click", (e) => {
+  const del = e.target.closest("[data-del]");
+  if (del) { txLayers.splice(Number(del.dataset.del), 1); drawLayers(); return; }
+  const now = e.target.closest("[data-now]");
+  if (!now) return;
+  const row = now.closest(".tl");
+  txLayers[Number(row.dataset.i)][now.dataset.now] = txRound(vid.currentTime || 0);
+  drawLayers();
+});
+$("txAdd").onclick = () => {
+  if (txLayers.length >= 8) return;
+  txLayers.push({ text: "", x: 0.5, y: 0.92, size: "m", font: "montserrat",
+                  color: "FFFFFF", start: 0, end: null });
+  drawLayers();
+  const inputs = $("txLayers").querySelectorAll(".tl-text");
+  inputs[inputs.length - 1].focus();
+};
+
+function shownText(c) {
+  if (c.overlay_text != null) return c.overlay_text;
+  const seo = c.seo || {};
+  return (c.edit && c.edit.title ? seo.title : seo.hook_text) || "";
+}
+function shownMode(c) {
+  if (c.overlay_mode) return c.overlay_mode;
+  if (c.edit && c.edit.title) return "title";
+  return c.edit && c.edit.captions && c.edit.captions !== "off" ? "hook" : "off";
+}
+function drawTextMode() {
+  for (const b of $("txModeBar").querySelectorAll("[data-mode]")) {
+    b.classList.toggle("on", b.dataset.mode === textMode);
+  }
+  $("txText").disabled = textMode === "off";
+}
+function toggleText() {
+  const p = $("player");
+  if (p.classList.contains("text-on")) { p.classList.remove("text-on"); return; }
+  const c = clips[cur];
+  if (!canFrame(c)) return;
+  textMode = shownMode(c);
+  $("txText").value = shownText(c).replace(/#\w+/g, "").replace(/\s+/g, " ").trim();
+  $("txMsg").innerHTML = "";
+  drawTextMode();
+  loadLayers(c);
+  p.classList.remove("seo-on", "trim-on", "cap-on", "react-on", "zoom-on");
+  closeFrame();
+  p.classList.add("text-on");
+  $("txText").focus();
+}
+$("pTextBtn").onclick = toggleText;
+$("txClose").onclick = () => $("player").classList.remove("text-on");
+$("txModeBar").onclick = (e) => {
+  const b = e.target.closest("[data-mode]");
+  if (!b) return;
+  textMode = b.dataset.mode;
+  drawTextMode();
+};
+$("txReset").onclick = () => {
+  const c = clips[cur];
+  if (!c) return;
+  const seo = c.seo || {};
+  $("txText").value = (textMode === "title" ? seo.title : seo.hook_text) || "";
+};
+$("txApply").onclick = async () => {
+  const c = clips[cur];
+  if (!canFrame(c)) return;
+  $("txApply").disabled = true;
+  busy(true, I18N.t("Burning the words in again…"));
+  $("txMsg").innerHTML = "";
+  vid.pause();
+  try {
+    const all = $("txAll").checked && !$("txAllRow").classList.contains("hidden");
+    const updated = await api(frameUrl(c, "text"),
+                              json("PUT", { text: $("txText").value, mode: textMode,
+                                            layers: layersForServer(c), layers_all: all }));
+    patchClip(cur, updated);
+    vid.src = `${updated.url}?v=${Date.now()}`;
+    $("pDownload").href = updated.url;
+    $("pDownload").setAttribute("download", updated.file);
+    vid.play().catch(() => {});
+    toast(I18N.t(updated.rerendering ? "Putting the text on the run's other clips too."
+                                     : "Words on screen changed."));
+    $("player").classList.remove("text-on");
+  } catch (e) {
+    $("txMsg").innerHTML = `<div class="err">${esc(e.message)}</div>`;
+  } finally {
+    busy(false);
+    $("txApply").disabled = false;
+  }
+};
+// ---------------------------------------------------------------- zooms
+//
+// Zooms placed by hand (issue #43): the automatic punch-ins follow speech,
+// so gameplay nobody talks over never got one. Times are the player's, like
+// the text boxes, and kept on the edited clip's own timeline on the server.
+
+let zmList = [];
+let zmAiming = -1;   // which zoom the next click on the video aims, or -1
+const ZM_LEVELS = [["1.25×", 1.25], ["1.5×", 1.5], ["2×", 2]];
+
+function zmWhere(z) {
+  const v = z.y < 0.34 ? "top" : z.y > 0.66 ? "bottom" : "middle";
+  const h = z.x < 0.34 ? "left" : z.x > 0.66 ? "right" : "";
+  if (v === "middle" && !h) return I18N.t("the centre");
+  return I18N.t(`the ${v}${h ? " " + h : ""}`);
+}
+
+function drawZooms() {
+  $("zmList").innerHTML = zmList.map((z, i) => `
+    <div class="tl${zmAiming === i ? " aiming" : ""}" data-i="${i}">
+      <div class="tl-row">
+        <select data-k="level">${ZM_LEVELS.map(([l, v]) =>
+          `<option value="${v}"${v === z.level ? " selected" : ""}>${l}</option>`).join("")}</select>
+        <button class="btn ghost sm" data-aim="${i}">${esc(I18N.t(zmAiming === i ? "Click the video…" : "Aim"))}</button>
+        <button class="ibtn sm tl-del" data-del="${i}" title="${esc(I18N.t("Remove"))}"><svg><use href="#i-close"/></svg></button>
+      </div>
+      <div class="tl-row zm-at">${esc(I18N.t("Toward"))} ${esc(zmWhere(z))}</div>
+      <div class="tl-row tl-time">
+        <span>${esc(I18N.t("From"))}</span>
+        <input type="number" data-k="start" min="0" step="0.1" value="${z.start}">
+        <button class="linkish" data-now="start">${esc(I18N.t("Now"))}</button>
+        <span>${esc(I18N.t("Until"))}</span>
+        <input type="number" data-k="end" min="0" step="0.1" value="${z.end}">
+        <button class="linkish" data-now="end">${esc(I18N.t("Now"))}</button>
+      </div>
+    </div>`).join("");
+  drawAim();
+}
+
+function drawAim() {
+  const z = zmList[zmAiming >= 0 ? zmAiming : 0];
+  const show = $("player").classList.contains("zoom-on") && !!z;
+  $("pAim").classList.toggle("hidden", !show);
+  if (show) {
+    $("pAim").style.left = `${z.x * 100}%`;
+    $("pAim").style.top = `${z.y * 100}%`;
+  }
+  $("pTap").classList.toggle("aim-mode", zmAiming >= 0);
+}
+
+function toggleZoom() {
+  const p = $("player");
+  if (p.classList.contains("zoom-on")) { closeZoom(); return; }
+  const c = clips[cur];
+  if (!canFrame(c)) return;
+  const off = txOffset(c);
+  zmList = (c.zooms || []).map((z) => ({ ...z, start: txRound(z.start + off), end: txRound(z.end + off) }));
+  zmAiming = -1;
+  $("zmMsg").innerHTML = "";
+  p.classList.remove("seo-on", "trim-on", "cap-on", "text-on", "react-on");
+  closeFrame();
+  p.classList.add("zoom-on");
+  drawZooms();
+}
+function closeZoom() {
+  $("player").classList.remove("zoom-on");
+  zmAiming = -1;
+  drawAim();
+}
+$("pZoomBtn").onclick = toggleZoom;
+$("zmClose").onclick = closeZoom;
+
+$("zmAdd").onclick = () => {
+  if (zmList.length >= 12) return;
+  const at = txRound(vid.currentTime || 0);
+  const end = txRound(Math.min(at + 2, vid.duration || at + 2));
+  zmList.push({ start: at, end: end > at + 0.4 ? end : txRound(at + 2), level: 1.5, x: 0.5, y: 0.5 });
+  zmAiming = zmList.length - 1;
+  drawZooms();
+};
+$("zmList").addEventListener("input", (e) => {
+  const row = e.target.closest(".tl");
+  const k = e.target.dataset.k;
+  if (!row || !k) return;
+  zmList[Number(row.dataset.i)][k] = Number(e.target.value) || 0;
+});
+$("zmList").addEventListener("click", (e) => {
+  const del = e.target.closest("[data-del]");
+  if (del) {
+    zmList.splice(Number(del.dataset.del), 1);
+    zmAiming = -1;
+    drawZooms();
+    return;
+  }
+  const aim = e.target.closest("[data-aim]");
+  if (aim) {
+    const i = Number(aim.dataset.aim);
+    zmAiming = zmAiming === i ? -1 : i;
+    vid.pause();
+    drawZooms();
+    return;
+  }
+  const now = e.target.closest("[data-now]");
+  if (now) {
+    zmList[Number(now.closest(".tl").dataset.i)][now.dataset.now] = txRound(vid.currentTime || 0);
+    drawZooms();
+  }
+});
+// While aiming, a click on the video picks the point instead of playing.
+$("pTap").addEventListener("click", (e) => {
+  if (zmAiming < 0 || !$("player").classList.contains("zoom-on")) return;
+  e.stopImmediatePropagation();
+  e.preventDefault();
+  const r = vid.getBoundingClientRect();
+  const z = zmList[zmAiming];
+  z.x = Math.round(Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * 1000) / 1000;
+  z.y = Math.round(Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)) * 1000) / 1000;
+  zmAiming = -1;
+  drawZooms();
+}, true);
+$("zmClear").onclick = () => { zmList = []; zmAiming = -1; drawZooms(); };
+// Zooms toward where the gameplay moves most, as a start to adjust. Nothing
+// is rendered until Zoom in again.
+$("zmFind").onclick = async () => {
+  const c = clips[cur];
+  if (!canFrame(c)) return;
+  $("zmFind").disabled = true;
+  $("zmMsg").innerHTML = "";
+  try {
+    const d = await api(frameUrl(c, "action"));
+    const found = (d.zooms || []).map((z) => ({ ...z, start: txRound(z.start), end: txRound(z.end) }));
+    if (!found.length) {
+      $("zmMsg").innerHTML = `<div class="hint">${esc(I18N.t("Nothing in this clip stands out enough to zoom on."))}</div>`;
+      return;
+    }
+    // Keep the ones placed by hand; add what was found where nothing is.
+    let added = 0;
+    for (const z of found) {
+      if (!zmList.some((m) => z.start < m.end && z.end > m.start)) { zmList.push(z); added += 1; }
+    }
+    zmList.sort((a, b) => a.start - b.start);
+    zmAiming = -1;
+    drawZooms();
+    $("zmMsg").innerHTML = `<div class="hint">${esc(I18N.t(added
+      ? "Found the busiest moments. Adjust them, then press Zoom in again."
+      : "The busiest moments are already covered by your zooms."))}</div>`;
+  } catch (e) {
+    $("zmMsg").innerHTML = `<div class="err">${esc(e.message)}</div>`;
+  } finally {
+    $("zmFind").disabled = false;
+  }
+};
+$("zmApply").onclick = async () => {
+  const c = clips[cur];
+  if (!canFrame(c)) return;
+  const off = txOffset(c);
+  const bad = zmList.find((z) => !(Number(z.end) - Number(z.start) >= 0.4));
+  if (bad) {
+    $("zmMsg").innerHTML = `<div class="err">${esc(I18N.t("Each zoom needs to last at least half a second."))}</div>`;
+    return;
+  }
+  $("zmApply").disabled = true;
+  busy(true, I18N.t("Zooming in…"));
+  $("zmMsg").innerHTML = "";
+  vid.pause();
+  try {
+    const body = zmList.map((z) => ({ ...z, start: Math.max(0, txRound(z.start - off)),
+                                      end: Math.max(0, txRound(z.end - off)) }));
+    const updated = await api(frameUrl(c, "zooms"), json("PUT", { zooms: body }));
+    patchClip(cur, updated);
+    vid.src = `${updated.url}?v=${Date.now()}`;
+    $("pDownload").href = updated.url;
+    $("pDownload").setAttribute("download", updated.file);
+    vid.play().catch(() => {});
+    toast(I18N.t(body.length ? "Zooms in." : "Zooms taken off."));
+    closeZoom();
+  } catch (e) {
+    $("zmMsg").innerHTML = `<div class="err">${esc(e.message)}</div>`;
+  } finally {
+    busy(false);
+    $("zmApply").disabled = false;
+  }
+};
+
+// ---------------------------------------------------------------- reaction
+//
+// One image or sound from the creator's own library on the clip's big
+// moment (issue #21). The run suggests one by mood when asked to; here it can
+// be swapped for any file in the library, or taken off, and the clip is
+// rendered again. What is chosen here sticks through later renders.
+
+let rxPick = null;   // the file chosen in the panel; "" for none
+
+function reactionUrl(name) { return `/api/reactions/file?name=${encodeURIComponent(name)}`; }
+
+function drawReaction() {
+  const c = clips[cur];
+  if (!c) return;
+  const has = (c.edit && c.edit.reaction) || "";
+  $("rxNow").textContent = has ? `${I18N.t("This clip has")} ${has}` : I18N.t("This clip has no reaction.");
+  const tags = reactionState.tags || [];
+  const chip = (name, label, kind) =>
+    `<button class="chip${rxPick === name ? " on" : ""}" data-rx="${esc(name)}">${kind === "sound" ? "&#9835; " : ""}${esc(label)}</button>`;
+  $("rxList").innerHTML = tags.length
+    ? chip("", I18N.t("None"), "") + tags.map((t) =>
+        `<div class="rx-tag"><span>${esc(t.tag)}</span><div class="chipbar wrap">${
+          t.files.map((f) => chip(f.name, f.name.split("/").pop(), f.kind)).join("")}</div></div>`).join("")
+    : `<p class="hint">${esc(I18N.t("The reactions folder is empty. Open it and put images or sounds in a subfolder per mood."))}</p>`;
+  const prev = $("rxPreview");
+  if (rxPick) {
+    const sound = /\.(mp3|wav|m4a|aac|ogg|flac|opus)$/i.test(rxPick);
+    prev.innerHTML = sound
+      ? `<audio controls src="${reactionUrl(rxPick)}"></audio>`
+      : `<img src="${reactionUrl(rxPick)}" alt="">`;
+  } else prev.innerHTML = "";
+  $("rxApply").disabled = rxPick === null || rxPick === has;
+  $("rxApply").textContent = I18N.t(rxPick === "" ? "Take it off" : "Put it in");
+}
+
+async function toggleReaction() {
+  const p = $("player");
+  if (p.classList.contains("react-on")) { p.classList.remove("react-on"); return; }
+  const c = clips[cur];
+  if (!canFrame(c)) return;
+  rxPick = null;
+  $("rxMsg").innerHTML = "";
+  p.classList.remove("seo-on", "trim-on", "cap-on", "text-on", "zoom-on");
+  closeFrame();
+  p.classList.add("react-on");
+  drawReaction();
+  await loadReactions();
+  drawReaction();
+}
+$("pReactBtn").onclick = toggleReaction;
+$("rxClose").onclick = () => $("player").classList.remove("react-on");
+$("rxOpen").onclick = async () => { await openReactions(); drawReaction(); };
+$("rxList").onclick = (e) => {
+  const b = e.target.closest("[data-rx]");
+  if (!b) return;
+  rxPick = b.dataset.rx;
+  drawReaction();
+};
+$("rxApply").onclick = async () => {
+  const c = clips[cur];
+  if (!canFrame(c) || rxPick === null) return;
+  $("rxApply").disabled = true;
+  busy(true, I18N.t(rxPick ? "Putting the reaction in…" : "Taking the reaction off…"));
+  $("rxMsg").innerHTML = "";
+  vid.pause();
+  try {
+    const updated = await api(frameUrl(c, "reaction"), json("PUT", { name: rxPick }));
+    patchClip(cur, updated);
+    vid.src = `${updated.url}?v=${Date.now()}`;
+    $("pDownload").href = updated.url;
+    $("pDownload").setAttribute("download", updated.file);
+    vid.play().catch(() => {});
+    toast(I18N.t(rxPick ? "Reaction changed." : "Reaction taken off."));
+    $("player").classList.remove("react-on");
+  } catch (e) {
+    $("rxMsg").innerHTML = `<div class="err">${esc(e.message)}</div>`;
+  } finally {
+    busy(false);
+    drawReaction();
+  }
+};
+
 $("frClose").onclick = closeFrame;
 $("pTrimBtn").onclick = toggleTrim;
 $("trimClose").onclick = () => $("player").classList.remove("trim-on");
@@ -4206,6 +6315,7 @@ $("pMini").onclick = () => {
 // ---------------------------------------------------------------- boot
 
 keyLinkFor($("setProvider").value);
+loadProfiles();
 checkSetup();
 refreshUsage();
 loadProcessor();

@@ -1,22 +1,27 @@
-"""Local LLM backend — OpenAI or Gemini, selected by LLM_PROVIDER."""
-import base64
-import json
+"""Local LLM backend — Gemini, Groq, OpenRouter, OpenAI, Claude or Ollama, selected by LLM_PROVIDER."""
 import re
+import threading
 import time
-import urllib.error
-import urllib.request
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from .. import usage
+from ..version import SITE_URL
 from ..config import (
+    PROVIDER_LABELS,
     current_model,
     current_provider,
-    philibert_url,
-    philibert_vision_model,
+    gemini_keys,
+    misplaced_key,
+    require_anthropic_key,
+    require_custom_base_url,
+    require_custom_key,
     require_gemini_key,
     require_groq_key,
     require_openai_key,
+    require_openrouter_key,
 )
+
+PROVIDERS = ("gemini", "groq", "openrouter", "openai", "anthropic", "ollama", "custom")
 
 # Models whose name says they are not for ranking text.
 _NON_TEXT = ("image", "tts", "embed", "robotics", "computer-use", "transcribe",
@@ -26,6 +31,27 @@ _NON_TEXT = ("image", "tts", "embed", "robotics", "computer-use", "transcribe",
 # network round trip on a settings load, so it is cached for the process.
 _model_cache: Tuple[float, List[str]] = (0.0, [])
 _MODEL_CACHE_SECONDS = 600
+
+# google-genai waits forever unless told otherwise. A connection that stalls
+# then raises nothing, so the retries in _call_gemini_with never start and the
+# run sits on one chunk for good -- a tester's one-hour video was still
+# "ranking" a day later. On expiry the call fails as a timeout and is retried
+# like any other blip, so the limit is how long a stall costs. It was ten
+# minutes, the OpenAI and Anthropic SDKs' default, and that is what a stall
+# then cost: measured on a 105-minute video, a 20-minute ranking chunk took
+# 20s on gemini-3.5-flash with full reasoning and 5s on flash-lite, while one
+# identical call sat 12.5 minutes before answering. Two minutes is six times
+# the slowest real answer and a fifth of what a stall used to cost. The probes
+# a settings page makes are tiny, so they get much less.
+_GEMINI_CALL_SECONDS = 2 * 60
+_GEMINI_PROBE_SECONDS = 30
+
+
+def _gemini_client(key: str, seconds: float = _GEMINI_CALL_SECONDS):
+    from google import genai  # type: ignore
+    from google.genai import types  # type: ignore
+    return genai.Client(api_key=key,
+                        http_options=types.HttpOptions(timeout=int(seconds * 1000)))
 
 
 def list_gemini_models(force: bool = False) -> List[str]:
@@ -42,8 +68,7 @@ def list_gemini_models(force: bool = False) -> List[str]:
         return cached
 
     try:
-        from google import genai  # type: ignore
-        client = genai.Client(api_key=require_gemini_key())
+        client = _gemini_client(require_gemini_key(), _GEMINI_PROBE_SECONDS)
         names = []
         for m in client.models.list():
             name = str(m.name or "").replace("models/", "")
@@ -72,8 +97,7 @@ def check_gemini_model(model: str) -> Optional[str]:
     of choosing is far cheaper than discovering it later.
     """
     try:
-        from google import genai  # type: ignore
-        client = genai.Client(api_key=require_gemini_key())
+        client = _gemini_client(require_gemini_key(), _GEMINI_PROBE_SECONDS)
         client.models.generate_content(model=model, contents="hi",
                                        config={"max_output_tokens": 1})
         return None
@@ -114,6 +138,10 @@ def call_openai_llm(prompt: str) -> str:
 
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+# The SDK waits ten minutes on a stalled request and then tries twice more, so
+# one stall held the run, and every run queued behind it, for half an hour.
+# Groq answers a ranking chunk in seconds.
+_GROQ_CALL_SECONDS = 2 * 60
 
 
 def call_groq_llm(prompt: str) -> str:
@@ -143,7 +171,8 @@ def call_groq_llm(prompt: str) -> str:
         ) from e
 
     model = current_model("groq")
-    client = OpenAI(api_key=require_groq_key(), base_url=GROQ_BASE_URL)
+    client = OpenAI(api_key=require_groq_key(), base_url=GROQ_BASE_URL,
+                    timeout=_GROQ_CALL_SECONDS)
     response = client.chat.completions.create(
         model=model,
         temperature=0.2,          # same as Gemini's: judgement, not invention
@@ -154,114 +183,396 @@ def call_groq_llm(prompt: str) -> str:
     return response.choices[0].message.content or ""
 
 
-# A long transcript has to fit whole: Ollama trims what does not fit without
-# saying so, and its OpenAI-style endpoint cannot ask for a bigger window. The
-# native one can, and it is also what Philibert's "Share my models" relay allows.
-PHILIBERT_NUM_CTX = 32768
-PHILIBERT_TIMEOUT = 1800     # a big model on a full GPU is slow, not stuck
-# Short, so the model leaves the GPU soon after the ranking, before the render.
-PHILIBERT_KEEP_ALIVE = "2m"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+# OpenRouter shows these on its own dashboard, so a user can see which of
+# their requests came from this app.
+_OPENROUTER_HEADERS = {"X-Title": "ClipMint",
+                       "HTTP-Referer": SITE_URL}
 
 
-def _philibert_post(path: str, body: Optional[dict], timeout: float) -> dict:
-    url = philibert_url() + path
-    data = None if body is None else json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+def _openrouter_client():
+    from openai import OpenAI  # type: ignore
+    return OpenAI(api_key=require_openrouter_key(), base_url=OPENROUTER_BASE_URL,
+                  default_headers=_OPENROUTER_HEADERS)
 
 
-def list_philibert_models() -> List[dict]:
-    """The models installed where PHILIBERT_URL points, or [] if it does not answer."""
+def call_openrouter_llm(prompt: str) -> str:
+    """OpenRouter backend: one key in front of models from every lab.
+
+    Same Chat Completions API as OpenAI and Groq, so the same client. No
+    response_format here: the free router hands the request to whichever free
+    model is up, and not all of them accept a JSON mode. Every caller already
+    pulls the JSON object out of plain text, as it does for OpenAI.
+    """
     try:
-        found = _philibert_post("/api/tags", None, 3).get("models") or []
-    except Exception:
-        return []
-    return [{"value": m["name"], "note": f"{m.get('size', 0) / 2 ** 30:.1f} GB"}
-            for m in found if "embed" not in m["name"]]
+        import openai  # noqa: F401  # type: ignore
+    except ImportError as e:
+        raise RuntimeError(
+            "openai is required to talk to OpenRouter (it speaks the same API). "
+            "Install it with:\n    pip install -r requirements-local.txt"
+        ) from e
 
-
-def _philibert_can_see(name: str) -> bool:
-    try:
-        return "vision" in (_philibert_post("/api/show", {"model": name}, 10).get("capabilities") or [])
-    except Exception:
-        return False
-
-
-def _philibert_pick(wanted: str, vision: bool) -> str:
-    """The model asked for if it is installed. If not, the smallest installed one
-    that can do the job, so a first run works before anything has been chosen."""
-    try:
-        found = _philibert_post("/api/tags", None, 5).get("models") or []
-    except Exception:
-        return wanted      # the request itself reports what is wrong
-    names = [m["name"] for m in sorted(found, key=lambda m: m.get("size", 0))
-             if "embed" not in m["name"]]
-    if wanted in names:
-        return wanted
-    seeing = [n for n in names if _philibert_can_see(n)]
-    choices = seeing if vision else ([n for n in names if n not in seeing] or names)
-    if not choices:
-        return wanted
-    print(f"[llm] {wanted} is not installed here; using {choices[0]}", flush=True)
-    return choices[0]
-
-
-def _philibert_chat(model: str, message: dict, temperature: float) -> str:
-    """One request to the local model. Never falls over to a cloud provider:
-    someone who chose this chose to keep their transcript and frames at home."""
-    model = _philibert_pick(model, bool(message.get("images")))
-    body = {
-        "model": model,
-        "stream": False,
-        "think": False,      # reasoning text would land in the JSON
-        "format": "json",
-        "keep_alive": PHILIBERT_KEEP_ALIVE,
-        "options": {"temperature": temperature, "num_ctx": PHILIBERT_NUM_CTX},
-        "messages": [message],
-    }
-    attempts = 3
-    for attempt in range(attempts):
-        try:
-            reply = _philibert_post("/api/chat", body, PHILIBERT_TIMEOUT)
-            break
-        except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", "replace")[:200]
-            if e.code == 404:
-                raise RuntimeError(f"Model {model} is not installed on Philibert ({detail}). "
-                                   f"Install it, or pick another in Settings.") from e
-            if attempt == attempts - 1:
-                raise RuntimeError(f"Philibert's model {model} failed: {detail}") from e
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-            if attempt == attempts - 1:
-                raise RuntimeError(f"Could not reach Philibert's models at {philibert_url()} "
-                                   f"({e}). Is Philibert or Ollama running?") from e
-        print(f"[llm] Philibert did not answer; retrying (attempt {attempt + 1}/{attempts})", flush=True)
-        time.sleep(5.0 * (attempt + 1))
-
-    text = (reply.get("message") or {}).get("content") or ""
+    model = current_model("openrouter")
+    response = _openrouter_client().chat.completions.create(
+        model=model,
+        temperature=0.2,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    usage.record("openrouter", model)
+    text = response.choices[0].message.content or ""
     if not text.strip():
-        raise RuntimeError(f"Philibert's model {model} returned no text "
-                           f"(done_reason={reply.get('done_reason')})")
+        raise RuntimeError(f"OpenRouter ({model}) returned no text")
     return text
 
 
-def call_philibert_llm(prompt: str) -> str:
-    return _philibert_chat(current_model("philibert"), {"role": "user", "content": prompt}, 0.2)
+def _custom_client():
+    from openai import OpenAI  # type: ignore
+    return OpenAI(api_key=require_custom_key(), base_url=require_custom_base_url())
 
 
-def call_philibert_vision(parts: list) -> str:
-    """Ollama takes a message's images as a list beside its text, so where each
-    one belongs is marked in the text."""
-    text, images = [], []
+def call_custom_llm(prompt: str) -> str:
+    """Any OpenAI-compatible service the person has set up: DeepSeek, a self-hosted server.
+
+    Same client as OpenAI, pointed at the address they gave. No response_format:
+    not every compatible service accepts JSON mode, and every caller already pulls
+    the JSON object out of plain text.
+    """
+    try:
+        import openai  # noqa: F401  # type: ignore
+    except ImportError as e:
+        raise RuntimeError(
+            "openai is required to talk to a custom provider (it speaks the same API). "
+            "Install it with:\n    pip install -r requirements-local.txt"
+        ) from e
+
+    model = current_model("custom")
+    response = _custom_client().chat.completions.create(
+        model=model,
+        temperature=0.2,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    usage.record("custom", model)
+    text = response.choices[0].message.content or ""
+    if not text.strip():
+        raise RuntimeError(f"The custom provider ({model}) returned no text")
+    return text
+
+
+# Ollama. Its own API rather than the OpenAI-compatible one, because only the
+# native one takes `num_ctx`: through the compatible endpoint every model runs
+# in Ollama's default 4k window and silently loses the top of a ranking
+# prompt, which is where the instructions are.
+_OLLAMA_PROBE_SECONDS = 3
+# A local model on a laptop GPU, or on the CPU, can take minutes over one
+# ranking chunk. That is slow, not broken.
+_OLLAMA_CALL_SECONDS = 30 * 60
+_ollama_seen: Tuple[float, bool] = (0.0, False)
+_ollama_caps: Dict[str, List[str]] = {}
+
+
+class OllamaError(RuntimeError):
+    pass
+
+
+def _ollama(path: str, payload: Optional[dict] = None,
+            timeout: float = _OLLAMA_PROBE_SECONDS) -> dict:
+    import requests
+    from ..config import ollama_host
+
+    url = ollama_host() + path
+    try:
+        if payload is None:
+            r = requests.get(url, timeout=timeout)
+        else:
+            r = requests.post(url, json=payload, timeout=timeout)
+    except requests.Timeout as e:
+        if timeout < 60:  # a probe, not a ranking call
+            raise OllamaError(f"Ollama isn't answering at {ollama_host()}.") from e
+        raise OllamaError(
+            f"Ollama took longer than {int(timeout // 60)} min on one request. "
+            f"A smaller model, or a GPU it fits on, answers faster."
+        ) from e
+    except requests.RequestException as e:
+        raise OllamaError(
+            f"Philibert's models aren't answering at {ollama_host()}. Open Philibert "
+            f"(or start Ollama) and leave it running, then try again."
+        ) from e
+    try:
+        body = r.json()
+    except ValueError:
+        body = {}
+    if r.status_code >= 400:
+        raise OllamaError(f"Ollama: {body.get('error') or r.text[:200] or r.status_code}")
+    return body
+
+
+def list_ollama_models() -> List[dict]:
+    """What has been pulled into this Ollama, biggest first, with what each can do.
+
+    Raises OllamaError when the server is not there, so the caller can say so
+    rather than show an empty list that looks like "no models".
+    """
+    out = []
+    for m in _ollama("/api/tags").get("models") or []:
+        name = m.get("name") or m.get("model")
+        if not name:
+            continue
+        caps = ollama_capabilities(name)
+        if caps and "completion" not in caps:
+            continue        # an embedding model cannot rank anything
+        details = m.get("details") or {}
+        out.append({"value": name, "size": int(m.get("size") or 0),
+                    "params": details.get("parameter_size") or "",
+                    "vision": "vision" in caps})
+    out.sort(key=lambda m: -m["size"])
+    return out
+
+
+def ollama_capabilities(model: str) -> List[str]:
+    """completion / vision / tools / thinking, as Ollama reports them.
+
+    Asked of the model rather than guessed from its name: llava, qwen2.5vl,
+    gemma3 and llama3.2-vision all see, and nothing in those names agrees.
+    An older Ollama that does not report capabilities gives an empty list.
+    """
+    if model not in _ollama_caps:
+        try:
+            _ollama_caps[model] = list(_ollama("/api/show", {"model": model})
+                                       .get("capabilities") or [])
+        except OllamaError:
+            return []
+    return _ollama_caps[model]
+
+
+# A model this size leaves room on a 16 GB card for its context and the rest.
+_COMFORTABLE_BYTES = 10 * 10 ** 9
+_PREFERRED_MODELS = ("qwen3:8b", "qwen3:14b", "qwen2.5vl:7b")
+_installed: Tuple[float, str, str] = (0.0, "", "")
+
+
+def _best_fit(models: List[dict]) -> str:
+    """One of the models known to work, else the biggest that is not a squeeze,
+    else the smallest. `models` is biggest first."""
+    names = [m["value"] for m in models]
+    known = next((n for n in _PREFERRED_MODELS if n in names), "")
+    if known or not models:
+        return known
+    return next((m["value"] for m in models if m["size"] <= _COMFORTABLE_BYTES), names[-1])
+
+
+def installed_ollama_model(wanted: str) -> str:
+    """`wanted` when it is installed, else one that is, so a first run works
+    before anything has been chosen. `wanted` again when nobody answers."""
+    global _installed
+    at, asked, picked = _installed
+    # A miss is remembered too, but briefly: Philibert may be starting right now.
+    if at and asked == wanted and time.time() - at < (60 if picked else 5):
+        return picked or wanted
+    try:
+        models = list_ollama_models()
+    except OllamaError:
+        _installed = (time.time(), wanted, "")
+        return wanted
+    names = [m["value"] for m in models]
+    if wanted in names or f"{wanted}:latest" in names or not models:
+        picked = wanted
+    else:
+        picked = _best_fit([m for m in models if not m["vision"]] or models)
+        if wanted:
+            print(f"[llm] {wanted} is not installed here; using {picked}", flush=True)
+    _installed = (time.time(), wanted, picked)
+    return picked
+
+
+_last_model = ""
+
+
+def _make_room_for(model: str) -> None:
+    """Unload the model used before this one. The text and vision models together
+    overfill a 16 GB card, and then both run many times slower than normal."""
+    global _last_model
+    last, _last_model = _last_model, model
+    if last and last != model:
+        try:
+            _ollama("/api/chat", {"model": last, "messages": [], "keep_alive": 0}, timeout=30)
+        except OllamaError:
+            pass        # only a speed-up
+
+
+def _ollama_chat(model: str, messages: List[dict], temperature: float = 0.2) -> str:
+    from ..config import OLLAMA_NUM_CTX
+
+    _make_room_for(model)
+    body = _ollama("/api/chat", {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        # Every caller wants one JSON object back, and Ollama can hold a model
+        # to that exactly, which small models otherwise drift out of.
+        "format": "json",
+        # Out of the GPU soon after the ranking, before the render needs it.
+        "keep_alive": "2m",
+        # Reasoning first makes each request several times slower.
+        **({"think": False} if "thinking" in ollama_capabilities(model) else {}),
+        "options": {"temperature": temperature, "num_ctx": OLLAMA_NUM_CTX},
+    }, timeout=_OLLAMA_CALL_SECONDS)
+    usage.record("ollama", model)
+    text = (body.get("message") or {}).get("content") or ""
+    if not text.strip():
+        raise RuntimeError(f"Ollama ({model}) returned no text")
+    return text
+
+
+def call_ollama_llm(prompt: str) -> str:
+    """Ollama backend: an open model on this computer. Free, private, offline.
+
+    Be honest about the trade: an 8-14B model that fits an 8 GB GPU ranks a
+    long transcript worse than the cloud providers do. It is here for running
+    with no key, no account and no upload, not because it picks better clips.
+    """
+    model = current_model("ollama")
+    if not model:
+        raise RuntimeError("No Ollama model is chosen. Open Philibert and install one "
+                           "(qwen3:8b is a good start), then pick it in Settings.")
+    return _ollama_chat(model, [{"role": "user", "content": prompt}])
+
+
+def _ollama_vision_model() -> Optional[str]:
+    """The model to show frames to: OLLAMA_VISION_MODEL, the chosen one if it
+    can see, otherwise the biggest pulled model that can."""
+    from .. import user_config
+    pinned = user_config.get("OLLAMA_VISION_MODEL", "")
+    if pinned:
+        return pinned
+    chosen = current_model("ollama")
+    if chosen and "vision" in ollama_capabilities(chosen):
+        return chosen
+    try:
+        return _best_fit([m for m in list_ollama_models() if m["vision"]]) or None
+    except OllamaError:
+        return None
+
+
+def _call_ollama_vision(parts: list) -> str:
+    import base64
+    model = _ollama_vision_model()
+    if not model:
+        raise RuntimeError("no Ollama model that can see images is pulled "
+                           "(install qwen2.5vl:7b in Philibert)")
+    # Ollama attaches a message's images beside its text rather than in
+    # between, and the callers interleave them ("CLIP 2: its four frames
+    # follow", then four frames). So each text part opens a message and the
+    # frames after it ride on that message, which keeps every frame with the
+    # header that introduces it.
+    messages: List[dict] = []
     for p in parts:
         if isinstance(p, str):
-            text.append(p)
+            messages.append({"role": "user", "content": p})
+            continue
+        if not messages:
+            messages.append({"role": "user", "content": ""})
+        messages[-1].setdefault("images", []).append(
+            base64.b64encode(p[0]).decode("ascii"))
+    return _ollama_chat(model, messages, temperature=0.1)
+
+
+# Claude's newer models can decline a request outright, and Anthropic will
+# re-run a declined one on another of its models inside the same call when
+# asked to. Haiku has no such fallback and rejects the parameter.
+_ANTHROPIC_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+# Thinking is part of the output budget on these models, as it is on Gemini
+# 3.x, so the ceiling has to leave room for it ahead of the JSON.
+_ANTHROPIC_MAX_TOKENS = 32000
+
+
+def _call_anthropic(content) -> str:
+    """One request to Claude. `content` is a string, or a list of content
+    blocks when there are frames to look at."""
+    try:
+        import anthropic  # type: ignore
+    except ImportError as e:
+        raise RuntimeError(
+            "anthropic is required for LLM_PROVIDER=anthropic. Install it with:\n"
+            "    pip install -r requirements-local.txt"
+        ) from e
+
+    model = current_model("anthropic")
+    client = anthropic.Anthropic(api_key=require_anthropic_key())
+    request = {
+        "model": model,
+        "max_tokens": _ANTHROPIC_MAX_TOKENS,
+        # Said outright because the default differs between models. No
+        # temperature: the current models reject one.
+        "output_config": {"effort": "medium"},
+        "messages": [{"role": "user", "content": content}],
+    }
+    if "haiku" not in model:
+        request["betas"] = [_ANTHROPIC_FALLBACK_BETA]
+        request["fallbacks"] = "default"
+
+    # Streamed, and the finished message collected: a ranking chunk can take
+    # longer to answer than a plain request is allowed to stay open.
+    try:
+        with client.beta.messages.stream(**request) as stream:
+            message = stream.get_final_message()
+    except anthropic.AuthenticationError as e:
+        raise RuntimeError("Anthropic did not accept the Claude API key. Check it "
+                           "under Settings.") from e
+    except anthropic.PermissionDeniedError as e:
+        raise RuntimeError(f"This Claude API key cannot use {model}: {e.message}") from e
+    except anthropic.NotFoundError as e:
+        raise RuntimeError(f"Claude has no model called {model}. Pick another "
+                           "under Settings.") from e
+    except anthropic.RateLimitError as e:
+        raise RuntimeError(f"Claude is rate limiting this key: {e.message}") from e
+    except anthropic.APIStatusError as e:
+        raise RuntimeError(f"Claude returned an error ({e.status_code}): {e.message}") from e
+    except anthropic.APITimeoutError as e:
+        raise RuntimeError(f"Claude ({model}) took too long to answer and the request "
+                           f"timed out.") from e
+    except anthropic.APIConnectionError as e:
+        # The SDK's own message is a bare "Connection error." The cause under
+        # it -- a certificate check, a proxy, DNS -- is what says whether this
+        # is the network or the machine, and a log from #26 had only the bare
+        # line to go on.
+        cause = e.__cause__ or e.__context__
+        why = (f" ({type(cause).__name__}: {str(cause).splitlines()[0][:120]})"
+               if cause and str(cause).strip() else "")
+        raise RuntimeError(f"Could not reach Anthropic{why}. Check the connection, "
+                           f"or a firewall or proxy in the way.") from e
+
+    usage.record("anthropic", model)
+    if message.stop_reason == "refusal":
+        category = getattr(message.stop_details, "category", None)
+        raise RuntimeError("Claude declined this request"
+                           + (f" ({category})" if category else ""))
+    text = "".join(b.text for b in message.content if b.type == "text")
+    if not text.strip():
+        raise RuntimeError(f"Claude ({model}) returned no text "
+                           f"(stop_reason={message.stop_reason})")
+    return text
+
+
+def call_anthropic_llm(prompt: str) -> str:
+    """Claude backend, through Anthropic's own SDK.
+
+    No JSON mode is asked for: every caller already pulls the JSON object out
+    of plain text, as it does for OpenAI and OpenRouter.
+    """
+    return _call_anthropic(prompt)
+
+
+def _as_anthropic_content(parts: list) -> list:
+    import base64
+    out = []
+    for p in parts:
+        if isinstance(p, str):
+            out.append({"type": "text", "text": p})
         else:
-            images.append(base64.b64encode(p[0]).decode("ascii"))
-            text.append(f"[image {len(images)}]")
-    message = {"role": "user", "content": "\n".join(text), "images": images}
-    return _philibert_chat(philibert_vision_model(), message, 0.1)
+            out.append({"type": "image", "source": {
+                "type": "base64", "media_type": p[1],
+                "data": base64.standard_b64encode(p[0]).decode("ascii")}})
+    return out
 
 
 def _is_daily_quota(msg: str) -> bool:
@@ -292,7 +603,57 @@ def call_gemini_llm(prompt: str, contents: Optional[list] = None) -> str:
         ) from e
 
     model = current_model("gemini")
-    client = genai.Client(api_key=require_gemini_key())
+    keys = gemini_keys() or [require_gemini_key()]
+    while True:
+        index = _first_live_key(keys, model)
+        try:
+            return _call_gemini_with(_gemini_client(keys[index]), model,
+                                     prompt, contents)
+        except _KeySpent as spent:
+            _spent_keys.add(_key_mark(keys[index], model))
+            if _first_live_key(keys, model, strict=True) is None:
+                if spent.daily:
+                    usage.mark_exhausted("gemini", model)
+                    raise DailyQuotaExceeded(
+                        f"Gemini's free-tier daily quota for {model} is used up"
+                        + (f" on all {len(keys)} keys" if len(keys) > 1 else "")
+                        + ". It resets at midnight US Pacific."
+                    ) from spent.__cause__
+                raise spent.__cause__
+            nxt = _first_live_key(keys, model)
+            print(f"[llm] Gemini key {index + 1} of {len(keys)} {spent.why} — "
+                  f"trying key {nxt + 1}", flush=True)
+
+
+# Extra keys are spares for the main one. A key that is spent for today, or
+# that Google refuses outright, is passed over for the rest of the day; the
+# mark carries the day so a run left open overnight starts on key 1 again.
+_spent_keys: Set[str] = set()
+
+
+def _key_mark(key: str, model: str) -> str:
+    return f"{usage.quota_day()}|{model}|{key[-8:]}"
+
+
+def _first_live_key(keys: List[str], model: str, strict: bool = False) -> Optional[int]:
+    """The first key not passed over today. With nothing left, the last key
+    (strict=False, so a call still gets made and reports the real error) or
+    None (strict=True, so the caller knows to stop)."""
+    for i, k in enumerate(keys):
+        if _key_mark(k, model) not in _spent_keys:
+            return i
+    return None if strict else len(keys) - 1
+
+
+class _KeySpent(Exception):
+    """This key cannot be used again today; another one might."""
+
+    def __init__(self, why: str, daily: bool):
+        super().__init__(why)
+        self.why, self.daily = why, daily
+
+
+def _call_gemini_with(client, model: str, prompt: str, contents: Optional[list]) -> str:
     # Gemini 3.x spends part of the output budget on internal reasoning before
     # emitting any JSON, so 8192 truncates long-chunk responses mid-object.
     config = {
@@ -328,17 +689,16 @@ def call_gemini_llm(prompt: str, contents: Optional[list] = None) -> str:
             msg = str(e)
 
             if _is_daily_quota(msg):
-                usage.mark_exhausted("gemini", model)
-                raise DailyQuotaExceeded(
-                    f"Gemini's free-tier daily quota for {model} is used up. "
-                    f"It resets at midnight US Pacific."
-                ) from e
+                raise _KeySpent("has used today's free quota", daily=True) from e
 
-            permanent = any(t in msg for t in (
-                "API_KEY_INVALID", "API key not valid", "PERMISSION_DENIED",
-                "UNAUTHENTICATED", "401", "403",
-                "INVALID_ARGUMENT", "NOT_FOUND", "404",
-            ))
+            # A refused key is that key's problem, so another key may work.
+            # A bad request or a missing model would fail on every key alike.
+            if any(t in msg for t in ("API_KEY_INVALID", "API key not valid",
+                                      "PERMISSION_DENIED", "UNAUTHENTICATED",
+                                      "401", "403")):
+                raise _KeySpent("was refused by Google", daily=False) from e
+
+            permanent = any(t in msg for t in ("INVALID_ARGUMENT", "NOT_FOUND", "404"))
             if permanent or attempt == attempts - 1:
                 raise
 
@@ -375,28 +735,110 @@ def call_gemini_llm(prompt: str, contents: Optional[list] = None) -> str:
 # Once a run has switched providers there is no point asking the spent one
 # again on every remaining chunk, so the choice sticks for the process.
 _fallback_provider: Optional[str] = None
+_given_up: Set[str] = set()
+# Why each provider this run left behind was left, in order. When the last one
+# fails too, the error has to say what happened first: a run that began on
+# Gemini and died on a fallback's 401 otherwise reads as an OpenAI problem.
+_failures: List[str] = []
+_warned_misplaced: Set[str] = set()
+
+_KEY_FOR = {"gemini": require_gemini_key, "groq": require_groq_key,
+            "openrouter": require_openrouter_key, "openai": require_openai_key,
+            "anthropic": require_anthropic_key, "custom": require_custom_key}
+
+
+def _key_usable(provider: str) -> bool:
+    """A key is saved for `provider`, and it is not plainly some other provider's."""
+    try:
+        key = _KEY_FOR[provider]()
+    except RuntimeError:
+        return False
+    owner = misplaced_key(provider, key)
+    if owner:
+        if provider not in _warned_misplaced:
+            _warned_misplaced.add(provider)
+            print(f"[llm] the key saved for {PROVIDER_LABELS[provider]} is from "
+                  f"{PROVIDER_LABELS[owner]}, so {PROVIDER_LABELS[provider]} "
+                  f"is skipped", flush=True)
+        return False
+    return bool(key)
 
 
 def _openai_is_configured() -> bool:
-    try:
-        return bool(require_openai_key())
-    except RuntimeError:
-        return False
+    return _key_usable("openai")
 
 
 def _groq_is_configured() -> bool:
+    return _key_usable("groq")
+
+
+def _anthropic_is_configured() -> bool:
+    return _key_usable("anthropic")
+
+
+def _openrouter_is_configured() -> bool:
+    return _key_usable("openrouter")
+
+
+def _custom_is_configured() -> bool:
+    """An address, a model name and a key are all saved for it."""
+    if not current_model("custom"):
+        return False
     try:
-        return bool(require_groq_key())
+        require_custom_base_url()
     except RuntimeError:
         return False
+    return _key_usable("custom")
 
 
-# Who to try when the preferred provider gives up, in order. Groq before
-# OpenAI because Groq's free tier costs nothing and OpenAI's does not exist:
-# falling back should not quietly start spending money.
+def _ollama_is_configured() -> bool:
+    """A model has been chosen for it, and the server is up right now.
+
+    Having Ollama installed is not enough: someone running it for something
+    else has not asked for it to rank clips. The answer is kept briefly so a
+    run that is down to its last rung does not probe once per chunk.
+    """
+    global _ollama_seen
+    from .. import user_config
+    if current_provider() != "ollama" and not user_config.get("OLLAMA_MODEL"):
+        return False
+    if not current_model("ollama"):
+        return False
+    at, up = _ollama_seen
+    if time.time() - at < 30:
+        return up
+    try:
+        _ollama("/api/version")
+        up = True
+    except OllamaError:
+        up = False
+    _ollama_seen = (time.time(), up)
+    return up
+
+
+# Who to try when the preferred provider gives up, in order. The free ones
+# before OpenAI, because OpenAI has no free tier: falling back should not
+# quietly start spending money. OpenRouter after Groq because its default is
+# the free router, which is slower and less predictable than Groq's own model.
+# Claude last: it is paid too, and it arrived after people had already set
+# OpenAI up as their paid fallback, so it does not jump ahead of it.
+# Ollama after the free cloud ones -- it is free too, but a small local model
+# ranks worse and slower -- and before the paid ones, so a run with a local
+# model to fall back on never starts spending money.
+# Gemini first: free, and the best ranker of the free ones. A run that starts on
+# it has already given it up by the time this list is read, so this rung is for
+# someone whose chosen provider is another one. It used to be missing, and a
+# Gemini key added when Groq ran out was saved and then never tried.
 _LADDER = (
+    ("gemini", lambda: _gemini_is_configured()),
     ("groq", _groq_is_configured),
+    ("openrouter", _openrouter_is_configured),
+    ("ollama", _ollama_is_configured),
+    # Set up by the person, so it may be paid, but it is their own key for
+    # their own chosen service, so it ranks ahead of OpenAI.
+    ("custom", _custom_is_configured),
     ("openai", _openai_is_configured),
+    ("anthropic", _anthropic_is_configured),
 )
 
 
@@ -407,10 +849,39 @@ def _switch_to(provider: str, why: str) -> None:
           f"({current_model(provider)})", flush=True)
 
 
-def _next_provider(why: str) -> Optional[str]:
-    """Move to the first configured fallback, or None if there is none."""
+# Ranking asks for several chunks at once, so two of them can fail on the
+# same provider together. Only the first may move the run on.
+_switching = threading.Lock()
+
+
+def _next_provider(why: str, failed: Optional[str] = None) -> Optional[str]:
+    """Move to the first configured fallback, or None if there is none.
+
+    `failed` is the provider the caller was using. When another thread has
+    already moved the run past it, the answer is wherever the run is now --
+    without that, a second chunk failing on Gemini would mark the fallback
+    the first one had just switched to as failed as well.
+    """
+    with _switching:
+        now = _fallback_provider or current_provider()
+        if failed and failed != now and failed in _given_up:
+            return now
+        return _next_provider_locked(why, failed or now)
+
+
+def _next_provider_locked(why: str, failed: str) -> Optional[str]:
+    # Never back to one this run already gave up on, or two failing free
+    # tiers would hand the run back and forth for ever.
+    _given_up.add(failed)
+    # Someone who picked Ollama picked it to keep the transcript on this
+    # computer. Handing the rest of the run to a cloud key saved for something
+    # else breaks that without asking, and a tester saw it as the app
+    # "switching to Groq by itself" mid-run. Stop instead: Try again resumes.
+    if current_provider() == "ollama":
+        return None
     for name, configured in _LADDER:
-        if configured():
+        if name not in _given_up and configured():
+            _failures.append(why)
             _switch_to(name, why)
             return name
     return None
@@ -424,8 +895,12 @@ def _switch_to_openai(why: str) -> None:
 # Groq's text model cannot see. This one can, and takes at most five images
 # per request, which is why the vision batch size asks who it is talking to.
 GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
-# Philibert: one clip's frames at a time, which a small vision model keeps apart.
-_IMAGES_PER_REQUEST = {"gemini": 20, "openai": 20, "groq": 5, "philibert": 4}
+# OpenRouter's limit is whichever model the request lands on; five is what the
+# smallest of the free vision models take.
+# Ollama's vision models are small and run on this machine's memory, so it
+# gets the same modest batch.
+_IMAGES_PER_REQUEST = {"gemini": 20, "openai": 20, "groq": 5, "openrouter": 5,
+                       "anthropic": 20, "ollama": 5}
 
 
 def _as_gemini_parts(parts: list) -> list:
@@ -449,7 +924,10 @@ def _as_openai_content(parts: list) -> list:
 def _openai_compatible_vision(parts: list, provider: str) -> str:
     from openai import OpenAI  # type: ignore
     if provider == "groq":
-        client, model = OpenAI(api_key=require_groq_key(), base_url=GROQ_BASE_URL), GROQ_VISION_MODEL
+        client, model = OpenAI(api_key=require_groq_key(), base_url=GROQ_BASE_URL,
+                    timeout=_GROQ_CALL_SECONDS), GROQ_VISION_MODEL
+    elif provider == "openrouter":
+        client, model = _openrouter_client(), current_model("openrouter")
     else:
         client, model = OpenAI(api_key=require_openai_key()), current_model("openai")
     response = client.chat.completions.create(
@@ -464,9 +942,21 @@ def _openai_compatible_vision(parts: list, provider: str) -> str:
 
 def _gemini_is_configured() -> bool:
     try:
-        return bool(require_gemini_key()) and not usage.is_exhausted("gemini", current_model("gemini"))
+        return _key_usable("gemini") and not _gemini_spent_today()
     except RuntimeError:
         return False
+
+
+def _gemini_spent_today() -> bool:
+    """Whether today's Gemini quota is known to be gone on every key.
+
+    The ledger's mark is per model, not per key. With spare keys it may have
+    been written before a spare was added, so trust it only with one key; with
+    several, a spent key answers its 429 at once and the next one is tried.
+    """
+    if not usage.is_exhausted("gemini", current_model("gemini")):
+        return False
+    return len(gemini_keys()) <= 1
 
 
 def vision_images_per_request() -> int:
@@ -484,11 +974,16 @@ def call_vision_llm(parts: list) -> str:
     """
     images = sum(1 for p in parts if not isinstance(p, str))
     first = _fallback_provider or current_provider()
-    if first == "philibert":
-        return call_philibert_vision(parts)
-    order = [first] + [p for p in ("gemini", "openai", "groq") if p != first]
+    order = [first] + [p for p in ("gemini", "openai", "groq", "openrouter", "anthropic",
+                                   "ollama")
+                       if p != first]
+    # Same promise as the ranking makes: frames stay on this computer too, even
+    # with a cloud key saved.
+    if current_provider() == "ollama":
+        order = ["ollama"]
     configured = {"gemini": _gemini_is_configured, "openai": _openai_is_configured,
-                  "groq": _groq_is_configured}
+                  "groq": _groq_is_configured, "openrouter": _openrouter_is_configured,
+                  "anthropic": _anthropic_is_configured, "ollama": _ollama_is_configured}
     last: Optional[Exception] = None
     for name in order:
         if not configured.get(name, lambda: False)():
@@ -498,6 +993,10 @@ def call_vision_llm(parts: list) -> str:
         try:
             if name == "gemini":
                 return call_gemini_llm("", contents=_as_gemini_parts(parts))
+            if name == "anthropic":
+                return _call_anthropic(_as_anthropic_content(parts))
+            if name == "ollama":
+                return _call_ollama_vision(parts)
             return _openai_compatible_vision(parts, name)
         except Exception as e:
             last = e
@@ -510,6 +1009,116 @@ def reset_fallback() -> None:
     """Forget a previous switch, so a new run re-checks the preferred provider."""
     global _fallback_provider
     _fallback_provider = None
+    _given_up.clear()
+    _failures.clear()
+    _warned_misplaced.clear()
+
+
+def _is_blocked(e: BaseException) -> bool:
+    """A 403: the provider read the key and still turned the request down.
+
+    That is not a bad key, and calling it one sent a tester round in circles
+    pasting a working key again. Groq answers a bare "Forbidden" to countries
+    and networks it does not serve, OpenAI says so with a code, and a key
+    without access to the chosen model gets a 403 too.
+    """
+    return (e.__class__.__name__ == "PermissionDeniedError"
+            or getattr(e, "status_code", None) == 403)
+
+
+def _is_auth_error(e: BaseException) -> bool:
+    """A 401: the key itself is wrong. A 403 is _is_blocked, not this."""
+    if _is_blocked(e):
+        return False
+    msg = str(e).lower()
+    return (e.__class__.__name__ == "AuthenticationError"
+            or "invalid_api_key" in msg or "incorrect api key" in msg
+            or "invalid x-api-key" in msg
+            or ("401" in msg and ("api key" in msg or "unauthorized" in msg)))
+
+
+def _provider_said(e: BaseException) -> str:
+    """The provider's own words, without the client's "Error code: 403 - {...}"."""
+    detail = getattr(e, "message", None)
+    body = getattr(e, "body", None)
+    if isinstance(body, dict):
+        inner = body.get("error", body)
+        if isinstance(inner, dict) and inner.get("message"):
+            detail = inner["message"]
+    detail = str(detail or e).strip().splitlines()[0] if str(detail or e).strip() else ""
+    return detail[:200].rstrip(".")
+
+
+def _blocked_message(provider: str, e: BaseException) -> str:
+    """Why a 403 happened, in words that point at the fix rather than the key."""
+    label = PROVIDER_LABELS.get(provider, provider)
+    said = _provider_said(e)
+    low = f"{said} {getattr(e, 'code', '') or ''}".lower()
+    if "country" in low or "region" in low or "territory" in low:
+        return (f"{label} turned down the request: it does not serve your country or "
+                f"region ({said}). The key is fine. In Settings, choose OpenRouter, or "
+                f"Ollama on this computer, instead.")
+    if "model" in low:
+        model = current_model(provider)
+        return (f"{label} turned down the request: this key cannot use {model} "
+                f"({said}). The key is fine. In Settings, pick another {label} model.")
+    return (f"{label} turned down the request (403 {said or 'Forbidden'}). The key was "
+            f"read, so pasting it again will not help: {label} blocks some countries "
+            f"and networks. Try without a VPN or on another network, or in Settings "
+            f"choose OpenRouter, or Ollama on this computer, instead.")
+
+
+def _short_reason(e: BaseException) -> str:
+    """One line on why a provider gave up, for the "Before that" list."""
+    if _is_blocked(e):
+        return f"403 {_provider_said(e) or 'Forbidden'}"
+    return (str(e).strip().splitlines() or [type(e).__name__])[0][:60]
+
+
+def _masked(key: str) -> str:
+    key = (key or "").strip()
+    return f"{key[:6]}…{key[-4:]}" if len(key) > 12 else "…"
+
+
+def _final_error(provider: str, e: BaseException) -> BaseException:
+    """What a run that has run out of providers should say.
+
+    The last provider's own error is kept as it is when nothing came before it
+    and it is not about the key: those messages are already specific, and
+    jobs._is_permanent reads them.
+    """
+    label = PROVIDER_LABELS.get(provider, provider)
+    if _is_blocked(e):
+        msg = _blocked_message(provider, e)
+    elif _is_auth_error(e):
+        try:
+            key = _KEY_FOR[provider]()
+        except (KeyError, RuntimeError):
+            key = ""
+        msg = f"{label} refused the API key saved for it ({_masked(key)})."
+        owner = misplaced_key(provider, key)
+        if owner:
+            other = PROVIDER_LABELS[owner]
+            msg += (f" That key is from {other}, saved under {label} by mistake. In "
+                    f"Settings, choose {other} as the provider and paste it there.")
+        else:
+            msg += f" Check it in your {label} account, then paste it again in Settings."
+    elif _failures or _warned_misplaced:
+        first = (str(e).strip().splitlines() or [type(e).__name__])[0][:160]
+        msg = f"{label} failed: {first.rstrip('.')}."
+    else:
+        return e
+    if _failures:
+        msg += " Before that: " + "; ".join(_failures) + "."
+    for skipped in sorted(_warned_misplaced):
+        try:
+            owner = misplaced_key(skipped, _KEY_FOR[skipped]())
+        except RuntimeError:
+            continue
+        name, other = PROVIDER_LABELS[skipped], PROVIDER_LABELS.get(owner, owner)
+        msg += (f" {name} was not tried: the key saved for it is from {other}. "
+                f"In Settings, choose {name} and paste your {name} key.")
+    return RuntimeError(msg)
 
 
 def call_local_llm(prompt: str) -> str:
@@ -532,19 +1141,31 @@ def call_local_llm(prompt: str) -> str:
     """
     provider = _fallback_provider or current_provider()
 
-    if provider == "philibert":
-        return call_philibert_llm(prompt)
-    if provider == "openai":
-        return call_openai_llm(prompt)
-    if provider == "groq":
-        return call_groq_llm(prompt)
+    if provider in ("openai", "groq", "openrouter", "anthropic", "ollama", "custom"):
+        call = {"openai": call_openai_llm, "groq": call_groq_llm,
+                "openrouter": call_openrouter_llm, "anthropic": call_anthropic_llm,
+                "ollama": call_ollama_llm, "custom": call_custom_llm}[provider]
+        try:
+            return call(prompt)
+        except Exception as e:
+            # The free tiers are the likeliest to be busy or rate limited, and
+            # a run that has paid for a transcription should not end on that.
+            # The paid ones take the same way out: a refused key or a declined
+            # request is no reason to lose the run when another key is set up.
+            # OpenAI used to be the exception, so a bad OpenAI key ended runs
+            # that Groq, set up right beside it, could have finished.
+            label = PROVIDER_LABELS.get(provider, provider)
+            if not _next_provider(f"{label} failed ({_short_reason(e)})", provider):
+                raise _final_error(provider, e) from e
+            return call_local_llm(prompt)
     if provider != "gemini":
         raise RuntimeError(
-            f"Unknown LLM_PROVIDER={provider!r}. Use 'philibert', 'gemini', 'groq' or 'openai'."
+            f"Unknown LLM_PROVIDER={provider!r}. Use 'gemini', 'groq', "
+            f"'openrouter', 'openai', 'anthropic', 'ollama' or 'custom'."
         )
 
-    if usage.is_exhausted("gemini", current_model("gemini")):
-        if _next_provider("today's Gemini quota is already spent"):
+    if _gemini_spent_today():
+        if _next_provider("today's Gemini quota is already spent", "gemini"):
             return call_local_llm(prompt)
         raise DailyQuotaExceeded(
             "Gemini's free-tier daily quota is already used up for today. It "
@@ -555,7 +1176,7 @@ def call_local_llm(prompt: str) -> str:
     try:
         return call_gemini_llm(prompt)
     except DailyQuotaExceeded:
-        if not _next_provider("Gemini's daily quota ran out"):
+        if not _next_provider("Gemini's daily quota ran out", "gemini"):
             raise
         return call_local_llm(prompt)
     except Exception as e:
@@ -564,6 +1185,6 @@ def call_local_llm(prompt: str) -> str:
         # -- a bad key, a withdrawn model -- would fail on another provider
         # too, but failing over costs one request and losing the run costs
         # half an hour, so the trade is worth making either way.
-        if not _next_provider(f"Gemini kept failing ({str(e).splitlines()[0][:60]})"):
-            raise
+        if not _next_provider(f"Gemini kept failing ({str(e).splitlines()[0][:60]})", "gemini"):
+            raise _final_error("gemini", e) from e
         return call_local_llm(prompt)

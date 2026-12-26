@@ -14,7 +14,7 @@ technology it uses, and *why* each piece is shaped the way it is.
 
 The [README](README.md) is the pitch. This is the map.
 The [case study](docs/case-study.md) is the five-minute version, and
-[docs/compare.md](docs/compare.md) sets ClipMint beside Opus Clip, Klap and Vizard.
+[docs/compare.md](docs/compare.md) sets ClipMint beside Opus Clip, Klap, Vizard and Submagic.
 [CONCEPTS.md](CONCEPTS.md) is the theory — the same system described in terms of
 the AI/ML and CS concepts behind it, for explaining the project rather than
 navigating it. Everything here was read
@@ -72,7 +72,8 @@ produces a set of ranked vertical clips ready to upload as YouTube Shorts,
 Reels or TikToks, each packaged for the app it is going to.**
 
 It downloads the source with **yt-dlp**, transcribes it locally with
-**faster-whisper**, sends the transcript to an **LLM (Gemini, Groq or OpenAI)**
+**faster-whisper** (starting on the sound while the video is still
+downloading), sends the transcript to an **LLM (Gemini, Groq, OpenRouter, OpenAI, Claude, any OpenAI-style service, or a local model through Ollama)**
 with a prompt tuned to find moments that travel (on a YouTube stream, with the
 chat replay's bursts marked in it, so it sees what the live audience reacted
 to), dedupes and scores the results,
@@ -80,9 +81,15 @@ shows **frames from each winner to a vision model** so its title names what is
 actually on screen, then renders the winners with **ffmpeg + OpenCV** into 9:16
 video (following whoever is talking when two people share the shot), and edits
 each one: word-by-word **captions** burned in with libass,
-quiet pauses cut, punch-ins on emphasis, and a scorecard saying why it ranked
-where it did. Any clip can then be trimmed, re-captioned or re-framed by hand,
-each rendered again from the original download. Once clips are on YouTube, it
+quiet pauses cut, punch-ins on emphasis (or zooms toward the on-screen action
+on gameplay), voices lifted over the game, music ducked under the voice and
+sound effects on the beats if asked, and a scorecard saying why it ranked where it
+did. The edit can be copied from an example Short the user likes. Any clip can
+then be trimmed, re-captioned, re-titled or re-framed by hand (the webcam
+marked by hand, for one clip or the whole run), given text boxes of its own or
+zooms placed with a click, each rendered again from the
+original download. Clips go to YouTube directly; TikTok and Instagram get a
+one-click kit and a reminder at the planned time. Once clips are on YouTube, it
 reads their view counts back, reports what is and is not working on the
 channel, and tunes the ranking on whatever survives a test against chance. It ships as a **FastAPI** backend behind a **vanilla-JS** single-page UI,
 wrapped in a native **pywebview** window and packaged by **PyInstaller** into a
@@ -90,7 +97,8 @@ Windows .exe, a mac .app and a Linux binary that need nothing installed.
 
 The whole thing runs on the user's own machine. What leaves is the transcript
 text and a few still frames per clip, sent to the model the user chose, and,
-only when B-roll is switched on, a few search words sent to Pexels.
+only when B-roll is switched on, a few search words sent to Pexels (or
+Pixabay, its fallback).
 
 ### The four stages
 
@@ -136,6 +144,14 @@ Ranking is not in the table because it is the one stage whose cost is not ours
 to measure — it is a network round trip to whichever provider is up, chunked
 over the transcript (§6.5), so it grows with length but the constant is
 somebody else's load that day.
+
+The stages are no longer strictly one after another. Since v1.36.0 the sound
+is fetched on its own and transcribed while the video downloads (§5, *Sound
+first*), so on a slow line the transcribe row mostly disappears into the
+download row. Measured from file times on two real runs before that change:
+a 105-minute video spent 11.5 minutes downloading, 9.3 transcribing, about 10
+waiting on the model (ranking, the judge, the vision pass and titles) and 1
+rendering ten clips.
 
 ---
 
@@ -262,17 +278,20 @@ shorts_generator/
 ├── performance.py          what the channel's view counts say; the ranking's tuning
 ├── layout_spec.py          natural language → LayoutSpec; quality ladder
 ├── render.py               one entry point that dispatches a LayoutSpec
-├── autoedit.py             after the cut: jump cuts, punch-ins, emoji, B-roll, one encode
+├── autoedit.py             after the cut: jump cuts, punch-ins, zooms, emoji, B-roll, one encode
+├── action.py               where gameplay moves most, for zooms toward the action
 ├── captions.py             burned-in word-by-word captions: four presets, ASS for libass
 ├── words.py                word timings for a rendered clip (faster-whisper, per clip)
 ├── hinglish.py             Hindi caption words from Devanagari into Roman script
-├── broll.py                where stock footage fits (the LLM) and fetching it (Pexels)
+├── broll.py                where stock footage fits (the LLM) and fetching it (Pexels, then Pixabay)
 ├── scorecard.py            a clip's score split into Hook / Moment / Look / Energy / Pace + why
 ├── brand.py                the channel's logo: stored, validated, placed in a corner
+├── profiles.py             several channels: each its own sign-in, logo and look
 ├── bundled.py              finds assets/ in a checkout or a PyInstaller build
 ├── vision.py               what each clip shows, from four of its frames
 ├── faces.py                face detection: YuNet, with Haar as the fallback
 ├── accel.py                which processor encodes video and runs Whisper
+├── picture.py              whether a file has a picture, and where it stops
 ├── seo.py                  Shorts, Reels and TikTok packaging, all ranked
 ├── playbook.py             the growth playbook: bundled, fetched, overridable
 │
@@ -328,13 +347,19 @@ plain dependency injection, and it's why the same prompts drive three backends.
 reset_fallback()                      ← undo any previous provider switch
       │
       ▼
+fetch_audio_first()                   ← the sound alone, when it can be had (§5)
 download_youtube_local()              ← stage: download   (bar 0.00 → 0.15)
+                                        on a second thread, behind transcription,
+                                        when the sound came first
 fetch_video_meta()                    ← title/channel/tags, best-effort
       │
       ├─── spec.time_ranges set? ────► render directly, skip everything below
       │
       ▼
 transcribe_local()                    ← stage: transcribe (bar 0.15 → 0.55)
+same_sound() → adopt_transcript()     ← the video's sound must match, or it is
+                                        transcribed again from the video
+_within_picture()                     ← cut the transcript back to where the picture stops
       │
       ▼
 analyse_audio()                       ← one loudness envelope for the whole VOD
@@ -417,6 +442,54 @@ copy, the download stage failed, and with it a finished 10 GB download, its
 transcript and its ranked highlights, over three-quarters of a megapixel. Now
 the refusal is logged and the cached file is returned. Everything keyed to it
 stays valid, because it is the same file it always was.
+
+### Sound first — `fetch_audio_first()`
+
+Download and transcription used to queue: Whisper could not start until the
+last byte of the video had landed, and on a 105-minute video that was 11.5
+minutes of a 32-minute run spent with the GPU idle. Transcription never looks
+at the picture, and the sound is a few percent of the bytes, so since v1.36.0
+the job fetches the sound on its own first and transcribes it while the video
+downloads on a second thread (`_execute` in `webapp/jobs.py`).
+
+The point is that the clips do not change, so every step is built to fall
+back to the old order rather than to approximate:
+
+- **The same stream.** `fetch_audio_first()` asks yt-dlp, with the real
+  download's own options (`_ydl_opts()`), which two formats it will merge,
+  and fetches that audio `format_id` alone. A video served as one combined
+  stream, a local file, or a copy already on disk that is good enough returns
+  `None`, and the run downloads first as it always did. So does any error.
+- **The same samples.** When the video lands, `transcriber.same_sound()`
+  hashes every sample transcription would read from each file, read exactly
+  the way it reads them: a short source decoded whole by `read_audio()`, a
+  long one slice by slice through `_read_slice()`. The two must be the same
+  length and the hashes equal. Spot checks were tried first and were not
+  enough: a seek into AAC lands a few hundred samples differently in an
+  `.m4a` than in the same track inside an `.mp4`, and an Opus seek at 30:00
+  read 120 samples short from the `.mkv` but not from the `.webm`. So
+  `_read_slice()` now starts decoding five seconds early and cuts the lead
+  off after the decoder, and with that every slice of both test videos (a
+  19-minute AAC one, a 105-minute Opus one) reads identically. The check
+  costs 2 seconds and 19 seconds on those. Whisper gets exactly the input
+  the video would have given it. That is as far as "the same" can go: on a
+  GPU, two runs over the very same file already differ (373 segments, then
+  369, on 30 minutes of it), so a transcript is never byte-for-byte
+  repeatable, sound first or not.
+- **The same transcript file.** `adopt_transcript()` writes the `.srt` beside
+  the video, as a run over the video would have, and takes the length a
+  sliced transcript reports from the video, the one figure that came from
+  the file rather than the samples. The audio and its own transcript files
+  are deleted. If the sound differs, they are deleted anyway and the video is
+  transcribed from scratch.
+
+The audio goes in a `.audio-first` subfolder of the source folder, because
+`_existing_download()` treats any `.webm` there carrying the video's id as a
+cached copy of the video. The chat replay, which is cached beside the video,
+is named after the file the download is about to write (`prepare_filename()`
+from the same planning call), and read again under the real name in the rare
+case the title changed in between. Stop and Pause reach the background
+download through `_progress_line`, the hook yt-dlp calls on every block.
 
 ### YouTube's bot gate — `local/yt_access.py`
 
@@ -569,9 +642,13 @@ the one that decides output quality.
 A stream, a vlog, a podcast and a tutorial are good for different reasons, and a
 ranking prompt written for one reads the others wrong. Told that every video is
 a game stream, the model goes looking for game narration in a travel vlog. So
-before anything is ranked, `resolve_content()` settles which of five kinds the
-video is — `stream`, `vlog`, `podcast`, `tutorial` or `other`
-(`content_kinds.py`).
+before anything is ranked, `resolve_content()` settles which of six kinds the
+video is — `stream`, `vlog`, `podcast`, `tutorial`, `sports` or `other`
+(`content_kinds.py`). Sports was added in v1.29.0, after a tester clipping UFC
+asked for it: there the moment is the action itself, and a ranker told to look
+for someone talking keeps choosing the commentators' chat over the knockout. Its
+rule book treats the commentary as a clue to where the action is (the voice
+jumping, the crowd erupting), and the judge weights the payoff frame most.
 
 **Told, or detected.** The *Kind of video* picker, or a word in the prompt
 ("my vlog", "podcast"), pins it. Otherwise one cheap call to
@@ -734,6 +811,15 @@ Videos at or over `LONG_VIDEO_THRESHOLD` (1800s / 30 min) are split into
 of overlap, advancing by `CHUNK_SIZE - OVERLAP` each step. Overlap exists so a
 moment straddling a boundary isn't cut in half by the chunking itself.
 
+Both numbers are settings (Settings → Long videos, or `CHUNK_MINUTES` and
+`CHUNK_OVERLAP_SECONDS`; 3-60 minutes, 0-180 seconds, overlap capped at a third
+of the chunk). A small local model or a free tier that answers "request too
+large" wants smaller chunks, and the split threshold shrinks with them
+(`long_video_threshold()`: the smaller of 30 minutes and 1.5 chunks), so a
+25-minute video is not sent whole to a model that can't take 20. The overlap is
+added to the checkpoint fingerprint when it differs from 60s; the chunk length
+already moves the chunk count.
+
 The critical detail is **rebasing**:
 
 ```python
@@ -755,6 +841,27 @@ and the declared duration has to cover that tail, because it is the bound the
 clamp measures against. Declaring `end - start` while carrying segments to
 `end + 60` meant every highlight found in that last minute was clamped to zero
 length and dropped, silently, on three of every four chunks.
+
+**Three chunks at a time.** The chunks are independent requests, so since
+v1.33.0 `get_highlights` sends `config.rank_parallel()` of them at once (3 by
+default, `RANK_PARALLEL` 1–6; always 1 on Ollama, where the "server" is this
+PC's own GPU and three answers at once are each three times slower). Three
+stays inside every free tier's per-minute allowance. Results are collected
+per chunk index and stitched back **in chunk order**, so the output is the
+same as the sequential version, and each finished chunk still goes to the
+checkpoint as soon as it lands, under a lock. The provider fallback had to
+change with it: two threads that hit the same spent quota must switch
+provider once, not twice, so `_next_provider(why, failed)` takes the provider
+that failed and does nothing if another thread has already moved past it.
+
+The judge (§6.14) and the vision pass (§6.13) send the same way since the
+v1.36.0: their batches of frames are just as independent, and
+one after another they were minutes of a ten-clip run. `parallel.in_parallel`
+sends `rank_parallel()` batches at once and hands the answers back in batch
+order, so every request and every score is the one the loop produced. The
+title writer is the exception and stays one request: it writes all ten titles
+in one go so they do not open alike, and its Reels and TikTok pass is built
+from those titles.
 
 ### 6.6 Resumable checkpoints
 
@@ -917,12 +1024,12 @@ whole transcript segments forward from the opening and picks:
 
 | The model's end time | What happens |
 |---|---|
-| Inside the band | Kept, snapped to the end of the sentence it lands in |
+| Inside the band | Kept, snapped to the end of the sentence it lands in — or, if that sentence runs far past the band, to the sentence end in the band nearest it (until v1.31.4 the model's own timestamp was used there as it was, which lands anywhere, often mid-word) |
 | Short of the band | Extended to the boundary nearest the band's **middle** — someone who typed "30 seconds" wants 30, and a run of 26s clips is the same complaint in a different shape |
 | Past the band | Cut at the **last** boundary that fits, keeping as much of the payoff as the length allows |
-| No boundary fits | The first one past the ceiling if it overruns by under 2.5s, else a cut at the ceiling on the quietest instant |
+| No boundary fits | The first one past the ceiling if it overruns by under 2.5s, else the quietest moment in the **3 seconds before** the ceiling (`_forced_cut()`), so the clip at least stops between words |
 
-Because it moves in whole segments, enforcing a length can never cut mid-word.
+Because it moves in whole segments, enforcing a length does not cut mid-word.
 
 **The opening is placed by the line, not the number.** The prompt asks for
 `first_line` — the exact sentence the clip opens on — and the model quotes it
@@ -934,12 +1041,23 @@ into the previous speaker's tail. A clip whose first two seconds fall below the
 dialogue-density floor steps forward up to four segments to find one that does
 not.
 
-Both cut points are then nudged to the quietest instant within ±0.4s, because a
-cut in a gap is inaudible and a cut on a loud frame is not.
+Both cut points are then nudged to a quiet instant, because a cut in a gap is
+inaudible and a cut on a loud frame is not — but **only away from the words**.
+`_snap_end()` moves an end up to 0.4s *later* and stops 50ms short of the next
+segment's start; `_snap_start()` moves a start only *earlier*, never past the
+first word's onset or back into the previous speaker. The nudge used to go
+±0.4s either way, which could pull an end back inside the last word or push it
+into the first syllable of whoever spoke next — a podcast tester's "it cut one
+of the guys off mid word".
 
 `reserve_seconds` shortens the band before any of this, so the room the hook
 cold open will take is held back rather than added on top — which is why
-30-second clips are still 30 seconds once it is on the front.
+30-second clips are still 30 seconds once it is on the front. The cold open is
+skipped when the payoff is already in the first 6 seconds, though, and then the
+room would stay empty: `refine()` checks the peak in the span it chose and, if
+no replay is coming, chooses the end again with the whole band. It also stores
+the band as typed (`duration_asked`), which is the floor the pause cut works to
+(§ the edit).
 
 ### 6.12 The hook cold open — `hook_open.py`
 
@@ -948,8 +1066,13 @@ line. Some moments are a build and a payoff, and the payoff — a scream, a
 laugh, the thing going wrong — is what stops a scroll. Open on the build and the
 first second is someone talking quietly.
 
-So a clip whose loudest moment lands more than 3s in gets 1.9s of that moment
-played first, then the clip in full. One ffmpeg pass over the **rendered** clip,
+So a clip whose loudest moment lands more than 3s in gets 2.5s of that moment
+played first, then the clip in full. It was 1.9s with a hard cut back to the
+start, and a tester read that as the video glitching and restarting: too short
+to register as a moment, and nothing to say the jump back was meant. Now the
+teaser fades to white over its last 0.12s and the clip fades in from white over
+0.2s, with the sound faded across the same join (`fade` with `color=white`, and
+`afade`). A flash is editing shorthand for "back in time". One ffmpeg pass over the **rendered** clip,
 splitting and concatenating its own frames, so the teaser is guaranteed to match
 the layout exactly:
 
@@ -959,9 +1082,17 @@ the layout exactly:
 [v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]
 ```
 
+(each half carries its `fade` and `afade` before the `concat`).
+
 It returns `None` — leaving the plain cut in place — when there is no audio
 envelope to find a peak in, when the peak is already at the front, or when
 anything at all goes wrong. A garnish must never cost a render.
+
+"At the front" means the first **6 seconds** (`ALREADY_UP_FRONT`). It was 3,
+and a peak at 3–6s produced a replay of seconds the viewer then watched again
+almost straight away — a tester called it "clipping the same part in the
+beginning". At 6s the replayed slice comes round again more than 7 seconds
+after it was shown, which reads as a preview rather than a repeat.
 
 Exports are also normalised to **-14 LUFS** (`render.LOUDNESS_FILTER`), the
 target all three platforms mix toward.
@@ -1011,7 +1142,8 @@ the picture, because on a gaming channel most of what decides whether a
 stranger stays is on screen.
 
 So after ranking, in `webapp/jobs.py`, the top `pool_size(num_clips)` candidates
-(twice the clips asked for, at least four more, at most 24) go to the vision
+(twice the clips asked for, at least four more, at most 24, or four more than
+the clips asked for when that is more than 24) go to the vision
 model as **four frames each** — `start+0.2`, `start+1.5`, the audio peak (or 60%
 through when the peak is too near an edge) and `end-1.5`, at 512px — with the
 opening line, everything said and the ranker's `on_screen` claim. It answers
@@ -1176,6 +1308,17 @@ proportionally more pixels to give.
 Net effect: a 1440p stream renders at 1440×2560 instead of being flattened to the
 1080p platform minimum.
 
+Every layout starts from the source's size, and `_probe_dimensions()` in
+`gaming_layout.py` is the one place it comes from. It asks ffprobe for JSON, not
+the terser CSV it used until v1.31.1. A file with a timecode track, which DaVinci
+Resolve exports usually carry, lists its video a second time inside a stream group,
+so CSV printed `1920x1080` twice and splitting on `x` left a height of
+`1080\n\n1920`. JSON keeps the stream list and the group apart. The same probe reads the stream's **rotation tag**. A phone held upright
+records a 1920×1080 picture tagged "turn 90°", and ffmpeg turns it upright as it
+decodes, so the filters see 1080×1920. Every crop is computed against the size
+the filters will see, so a ±90° tag swaps width and height; without that, the
+crop asked for a window wider than the frame and ffmpeg refused the render.
+
 ### 7.2 `stacked` — the webcam-over-gameplay layout
 
 `local/gaming_layout.py`. This is the reason the repo exists.
@@ -1193,6 +1336,14 @@ Net effect: a 1440p stream renders at 1440×2560 instead of being flattened to t
        1080 × 1920
 ```
 
+Not every clip is split. Since v1.40.4 `framing.can_split` wants a wide source
+and an output no wider than it is tall: a 16:9 output would need panels three to
+four times wider than tall, and an upright recording is a camera, not a game
+with an overlay. Anything else goes to the face-follow crop whole, unless the
+webcam was marked by hand. Both panels are cut at their own shape, so neither is
+stretched, and `framing.shown_layout` tells the edit which layout a clip really
+got, so a caption is only put on the seam when there is one.
+
 The webcam is **not a hardcoded rectangle.** Each clip gets its overlay located
 from scratch. The first version of this took the median face in the corner and
 cropped five face-widths around it, and real streams broke it twice: it locked
@@ -1209,7 +1360,17 @@ move** — which means looking at more than the clip:
    detection counts how many others sit within a face-width of it, and the
    best-supported one plus its neighbours is the streamer (`_recurring_face`).
    A face in the game appears in one or two samples and loses the vote. Only
-   detections near the configured `corner` take part.
+   detections near the corner take part. When the prompt names no corner
+   (`webcam_corner="auto"`, the default since v1.29.0) each of the four is
+   tried and the biggest cluster wins, ties going to the one furthest from the
+   middle, since the corner regions overlap and a centred face is in all of
+   them (`_best_corner_cluster`). It was bottom-left unless told otherwise,
+   which turned every other overlay into a centre crop. The corner it was
+   found in comes back as `cam["corner"]`, and the gameplay crop is nudged
+   away from that side, left or right. When no face recurs in any corner the
+   clip is rendered as the game alone. That used to be said only in the log;
+   since v1.30.0 the frame editor says it too (`no_webcam` from
+   `_frame_geometry`), with what to type to point the search at a corner.
 3. **The overlay's border is found, not guessed** (`_overlay_bounds`). Two maps
    over the samples: the 20th-percentile Sobel gradient (an edge present in
    ~80% of samples) and the per-pixel standard deviation (how much the picture
@@ -1266,6 +1427,10 @@ crop that is always moving a little reads as a shaky camera. So the path is now
    median.
 3. **Operate** (`_operate`): the window does not move while the face stays inside
    a `DEAD_ZONE` of 12% of the window; when it leaves, the window re-centres on it.
+   Since v1.40.1 it also re-centres on a face that has stayed more than
+   `SETTLE_ZONE` (3%) to the same side for `SETTLE_SECONDS` (1.5s). Before that,
+   someone who leaned and stayed there sat about 10% off-centre for the rest of
+   the clip. Swaying from side to side still moves nothing.
    A jump larger than `CUT_JUMP` between samples is a cut in the source.
 4. **Ease**: a zero-lag Gaussian (`EASE_SECONDS` 0.45) over each stretch between
    cuts, so every move eases in and out and a cut stays a cut.
@@ -1375,6 +1540,19 @@ marks the encoder broken for the rest of the run; `reset_run()` at the start of
 each job gives it another chance. Measured here: the stacked layout renders 30s
 of 720p60 in **10.6s on NVENC against 20.3s on the CPU**.
 
+**An encode that succeeds can still have no picture.** Cut a window from past
+the point where a source's picture stops — a recording whose video dropped out,
+an export with a long audio-only tail — and ffmpeg exits 0: it writes the
+sound, and the mp4 muxer leaves out a video track that got no frames. The file
+plays as a black screen, and the auto-edit and the cold open, which both need a
+video stream, skipped it without a word. Since v1.31.3, `run_encode` probes
+what it wrote (`_require_picture()`, using `picture.py`) and fails the clip
+with a message that says so. The real fix is upstream: after transcription,
+`jobs._within_picture()` asks `picture.picture_seconds()` how long the picture
+runs and cuts the transcript ranking sees back to that, so no clip is chosen
+from a part with nothing to watch. `picture_seconds()` reads the stream's own
+duration, or the `DURATION` tag mkv and webm keep it in, and ignores cover art.
+
 **Transcription** runs on CTranslate2, which uses an NVIDIA GPU through CUDA —
 but only with NVIDIA's cuBLAS and cuDNN, which the published single-file builds
 leave out (~2 GB). The old check asked CTranslate2 whether it could *count* a
@@ -1446,6 +1624,10 @@ second pass over the finished clips, in three steps:
      comes in 0.25s windows, so a pause is only listened to from one window in
      from each edge, or it hears the word next to it. Slivers under 0.2s
      without a word in them are dropped, and the piece count is capped at 40.
+     When the prompt asked for a length, the cut never takes the clip under
+     the shortest length typed (`_keep_at_least()`): the smallest cuts go back
+     in first, since the biggest pauses are the ones worth losing. Before,
+     ranking made a clip as long as asked and the pause cut took seconds back.
    - Every word is **remapped** onto the new, shorter timeline, and so is
      `hook_peak`, which the cold open reads afterwards (`hook_peak_offset`).
    - *Punch-ins.* A trigger phrase from `signals.TRIGGER_PHRASES`, a word
@@ -1457,10 +1639,13 @@ second pass over the finished clips, in three steps:
    - *Emoji* are a controlled word list (`EMOJI_WORDS`, English), a few per
      clip, never the same one twice. The art is Twemoji (CC-BY 4.0), rendered
      to PNG in `assets/emoji/`.
-   - *B-roll* is opt-in and needs the user's own Pexels key. One LLM request
-     for the whole batch reads each clip's timed lines and names up to two
-     concrete, filmable things, never in the first 3s or last 2s. Each is
-     searched on Pexels, downloaded once to `output/b-roll/`, and reused. It
+   - *B-roll* is opt-in and needs the user's own Pexels or Pixabay key. One
+     LLM request for the whole batch reads each clip's timed lines and names
+     up to two concrete, filmable things, never in the first 3s or last 2s.
+     Each is searched on Pexels first, and on Pixabay when there is no Pexels
+     key or Pexels has nothing long enough (Pixabay searches are cached for a
+     day, as its API asks), downloaded once to `output/b-roll/`, and reused.
+     The same footage is never used twice in one run. It
      never runs on a stream, where the gameplay is the picture.
 3. **Render** (`autoedit.render`). One ffmpeg filtergraph per clip:
    `trim`/`atrim` + `concat` for the cuts (with 12ms audio fades so they
@@ -1475,7 +1660,18 @@ second pass over the finished clips, in three steps:
 
 **Captions** (`captions.py`) are ASS for libass, one event per word: the whole
 line on screen, the spoken word recoloured and popped with `\t` scale
-transforms. The four presets are complete looks, not knobs: *bold* (Montserrat
+transforms.
+
+**Right-to-left lines are laid out by hand.** The lit word is its own run of
+text, so it can take its own colour, and libass (as ffmpeg drives it) applies
+the Unicode bidi algorithm inside each run but places the runs left to right.
+Arabic captions came out back to front. `_rtl_line()` calls a line RTL when
+more of its letters are Arabic or Hebrew than Latin, Greek or Cyrillic; then
+every word gets its own run and `_visual_order()` emits them in reverse, keeping
+a stretch of non-RTL words ("GTA 6") in its own order inside the line, and
+`_rtl_word()` moves a word's closing `!`/`؟` to the side it ends on. It was
+checked by rendering frames and measuring where the lit word's yellow lands:
+first word furthest right, each later word further left. The four presets are complete looks, not knobs: *bold* (Montserrat
 Black, yellow), *punch* (Anton, two words, green), *clean* (sentence case on an
 opaque box; a see-through box shows darker patches where libass's per-run
 boxes overlap) and *comic* (Bangers, purple edge). The fonts ship in
@@ -1483,7 +1679,10 @@ boxes overlap) and *comic* (Bangers, purple edge). The fonts ship in
 looks different on every PC. On the stacked layout the line sits on the seam
 between webcam and gameplay; elsewhere at 70% height, above the band each app
 covers with its own buttons. Lines break at the word limit, on punctuation, and
-before a pause. Scripts written without spaces (Japanese, Chinese, Thai) are
+before a pause. "Punctuation" is `_TRAILING_MARKS`, the same set the RTL code
+uses, so Arabic `؟ ، ؛`, the Urdu full stop `۔` and `…` end a line too; until
+v1.34.2 (PR #41) `chunk_words()` had its own ASCII-only list, and an Arabic
+question and its answer could share a caption. Scripts written without spaces (Japanese, Chinese, Thai) are
 joined without them.
 
 Three things can be put over a preset without unpicking it, all on the
@@ -1533,6 +1732,35 @@ the exact slice `hook_open` will replay (its own `REPLAY_LEAD` and
 spec has the cold open on. Checked on a real clip with a 1.9s cold open: the
 line is up from 0 to 4.5s and gone at 4.8. Captions off means no hook line.
 
+**Turning it off** (`hook_line`, v1.32.0). A tester wanted captions without the
+hook and had no way to say so. `LayoutSpec.hook_line` (default on) is an edit
+field like the others: a box in the edit panel, or *"no hook line"* / *"remove
+the hook text"* in the prompt, where the words win. Off, `plan()` leaves
+`plan.hook` empty, so `hook_windows()` returns nothing and `build_ass()` writes
+no `Hook` line. A title asked for with `title_on_screen` still shows.
+
+**Not saying it twice** (v1.40.1). `captions.repeats_opening()` compares the
+hook line with the words spoken in the clip's first seconds, and `analyse()`
+drops the line when three quarters of it is already in the captions. Testers
+reported "two captions", and this is the likely cause. A hook a person typed
+(`seo.edited`) is never dropped.
+
+**The dark box** (`caption_box`, v1.40.1). Default on. Off, `captions.look()`
+turns the Clean style's box into a letter outline and `build_ass()` does the same
+for the `Hook` style, so no text on the clip has a box. *"No black box"* in the
+prompt sets it; *"no black bars"* doesn't, because that usually means the
+letterbox. It is matched before *"no captions"*, or *"no caption box"* would
+turn the captions off.
+
+**The title instead** (`title_on_screen`, v1.29.0). A tester wanted "a sort of
+title at the front" and the prompt had no way to ask. With it on, `plan()` puts
+the clip's SEO title in the hook's place (hashtags stripped), `hook_is_title`
+makes `hook_windows()` return the whole clip as one window, which already
+covers the cold open's slice, and `build_ass()` cuts it on a word at
+`TITLE_CHARS` (90) rather than the hook's 60. Asked for by name, it shows with
+captions off too: `render()` borrows the default style's face for a script with
+no words, and the run record still says captions were off.
+
 **Settings** live on `LayoutSpec` (`captions`, the four `caption_*` fields,
 `cut_pauses`, `punch_ins`, `emoji`, `broll`), so a trim or a retry re-renders with the edit the run was
 made with. A manifest from before these fields existed reads back with all of
@@ -1568,6 +1796,109 @@ libass every clip would ship with no captions and nothing would say so.
 Every step fails soft. No faster-whisper means no words, so no captions, cuts
 or punch-ins. An encode that fails keeps the plain render. `polish()` never
 raises into the run. What was done is recorded on the clip as `edit`.
+
+**Sound** (`sound.py`, since v1.33.0) is mixed in the same encode. Music
+comes from the profile's `music` folder; ClipMint ships none, because nothing
+it could ship would be safe from a claim. Each clip's track is picked by a
+CRC of its start and end, so a re-render gets the same one and neighbours
+mostly differ, and the name is kept on the clip as `music_track`. The track
+is looped, trimmed to the clip, brought to -16 LUFS with `loudnorm`, set to
+the chosen level and **ducked under the clip's own sound** with
+`sidechaincompress`, keyed by the voice. The duck is gentle on purpose
+(threshold 0.06, ratio 4): on a stream the game never stops, and the first,
+harder setting measured 8 to 19 dB of extra cut, which held the music under
+for the whole clip. Effects are planned on the new timeline
+(`plan_effects`): the creator's own files from the `sounds` folder when their
+name is said, then a boom on the peak, a whoosh just before each punch-in and
+a pop on each emoji, at most eight, 1.2s apart. The built-in three are made by
+ffmpeg's `anoisesrc` and `sine` sources, so nothing is downloaded. Everything
+meets in one `amix` with `normalize=0` and an `alimiter`. When only the sound
+changed, the picture is stream-copied, about a second a clip.
+
+**Reactions** (`reactions.py`, issue #21, v1.34.0) come from the
+profile's `reactions` folder, one subfolder per mood; `library()` lists
+`{tag: ["tag/file"]}`. `suggest()` counts each tag's words in `clip_text()`
+(the title, hook sentence, first line, ranking reason, SEO title and hook, and
+the words heard) and takes the tag with the most hits: the common moods have a
+word list in `_MOODS`, any other folder name matches its own words. No hits,
+no reaction; the abstention is the point, since a meme on a misread moment is
+worse than none. Within the tag a CRC of the clip's span picks the file, as
+with music. `pick()` lets a clip's own `reaction` win: a "tag/file" someone
+chose, or `""` for taken off, which no later render overrides. In the edit
+(`_plan_reaction`) it lands on the same peak the boom and the cold open use, or
+a third of the way in without one. An image is an overlay under two seconds
+long (a GIF with `-ignore_loop 0`), over the gameplay under the captions on
+`stacked` and small in the top-left corner otherwise, so it is never on the
+face. A sound is added to the effects by path and pushes out any effect within
+`MIN_GAP`. `resolve()` only accepts a "tag/file" whose parent's parent is the
+library folder, since the name arrives from the page.
+
+**Titles by hand.** `overlay_text` and `overlay_mode` (`hook`, `title`,
+`off`) on a clip override what `analyse` would put across the top
+(`_apply_overlay`), and a clip with either runs the edit even when nothing
+else asked for it.
+
+**Text boxes of the creator's own** (`text_layers`, issue #43, v1.40.0). Up to
+eight per clip, cleaned by `captions.normalise_layers()`: the text, a centre
+point as fractions of the frame, a size (`LAYER_SIZES`, fractions of the short
+side like the caption presets), one of the bundled faces, an RRGGBB colour, and
+`start`/`end` on the edited timeline (`end` None for the whole clip). They are
+not a second pass: `layer_events()` writes each as a `Dialogue` on layer 2 of
+the same ASS script, with `\an`, `\pos`, `\fn`, `\fs` and colour overrides,
+so they cost nothing extra in the encode. A box past x=0.66 or before 0.34 is
+anchored on its outer edge (`\an6`/`\an4`) so it grows inwards, not off the
+frame. `{`, `}` and `\` in the text are swapped out, since libass would read
+them as override codes. With captions off the script is still written (in the
+default style, with no words) so the boxes have somewhere to go, and
+`copy_layer_fonts()` puts every face they use in the fonts folder.
+`PUT …/text` takes `layers` and `layers_all`; the second sets the same boxes
+on the run's other clips and re-renders them in the background.
+
+**The voice over the game** (`voice_boost`: `off` / `some` / `lots`, v1.40.0).
+There is one mixed track and no stems, so `sound.voice_filter()` does what an
+editor would: a `pan` that pulls the stereo sides down (a mic sits in the
+middle, game sound is spread wide, so the game drops more than the voice),
+an `equalizer` lift around 3 kHz, and a `volume` expression evaluated per
+frame that rises while someone talks. The talking spans come from the heard
+words (`speech_spans()`, padded and merged across gaps under 0.6s), and each
+span ramps in and out over 0.15s with `clip()` so the level rides like a fader
+instead of stepping. An `alimiter` closes the chain. It runs before the music
+and effects, so the music's duck is keyed by the lifted voice; with nothing
+else to mix, `mix()` returns the lifted voice alone. Measured on a test clip
+with game sound panned wide and a centred voice: the sides drop about 9 dB
+between lines and the middle rises about 8 dB during them. A mono clip has no
+sides and gets only the lift.
+
+**Zooms placed by hand** (`zooms`, v1.40.0). `normalise_zooms()` keeps up to
+twelve windows of at least 0.4s, a level snapped to 1.25×, 1.5× or 2×, and a
+point to zoom toward; an overlapping window loses to the earlier one. They are
+not the punch-ins' fixed crops: each window is trimmed out, run through
+`zoompan` with `d=1` (one output frame per input frame, at the clip's own rate,
+which `_probe` now reads) and a smoothstep on the zoom over its first and last
+0.3s, then its timestamps are put back and it is overlaid while it lasts. The
+subtitles filter comes after, so captions and text boxes stay sharp over a
+zoom. An automatic punch-in overlapping a window placed by hand is dropped.
+
+**Zooms toward the action** (`action.py`, `action_zooms`, v1.40.0). Punch-ins
+follow speech, so gameplay with nobody talking had nothing to follow. `find()`
+reads the clip six times a second at 96 pixels across, takes the frame
+difference above a noise floor, and scores each moment by how much of all the
+change sits in the busiest 2×2 block of a 5×8 grid. A pan, a cut or a flash
+changes everything at once and scores low however big it is, so strength is
+measured only against the clip's own concentrated moments, and a floor drops
+blinking icons. The top 8% (scoreboard) and bottom 28% (hands and gun) are left
+out, and the aim is pulled 40% toward the middle, where a crosshair is.
+Peaks at least 4s apart, one per 7s of clip and four at most, become 1.25×
+zooms from 0.5s before to 1.6s after, in the same `zoompan` path. Only on the
+`center` layout, where no webcam panel or followed face can be pushed out of
+frame. A clip whose `zooms` were set in the player (even to `[]`) is never
+given automatic ones; `GET …/action` runs `find()` on the clip as it is and
+returns zooms for the panel to show, without rendering.
+
+**Captions only** (`captions_only`, v1.38.0) reuses the exact-span path: the whole
+video becomes the one span, so nothing is transcribed for ranking and nothing is
+ranked, and every edit except the captions is off. The render reads the words
+itself, the same as for any clip.
 
 ### 7.8 Why it ranked — `scorecard.py`
 
@@ -1615,7 +1946,7 @@ produce:
 - **`asks`**: a mixed request as groups with their own counts,
   `[{"count": 2, "want": "funny moments"}, {"count": 2, "want": "moments that
   ask the viewer a question"}]`. Kept only with two or more groups (one group
-  is what the brief already says), capped at ten clips by trimming the last
+  is what the brief already says), capped at `MAX_CLIPS` (100) by trimming the last
   group, and `num_clips` becomes their sum.
 - **`reply`**: one sentence in the user's language saying what it will make,
   shown under the box like a chat answer.
@@ -1642,6 +1973,22 @@ one read, the instant keyword fallback queued behind them, and the whole app
 froze on *Reading what you asked for*
 ([#16](https://github.com/kleZ799/clipmint/issues/16)).
 
+**The keywords speak seven languages, because the model is not always there.**
+Until v1.30.0 the layout phrases were English only, on the reasoning that the
+model reads everything else. But the live preview never asks the model, and a
+spent quota or a dropped connection takes it away mid-run. Then "cámara
+arriba" set nothing: `layout_set` stayed false, and a stream the detector took
+for a podcast was moved to the face-follow framing with no webcam panel at
+all, the opposite of what was typed ([#17](https://github.com/kleZ799/clipmint/issues/17)). English had
+the same hole one word along: "webcam on top" was read, "camera on top" was
+not. `_CAM_ON_TOP` now pairs a word for the camera with a word for "top"
+within forty characters, in English, Spanish, Portuguese, French, German,
+Russian, Japanese and Hindi, with `_NO_CAM` and `_FOLLOW_FACE` beside it and
+"directo", "ao vivo" and the rest added to the words that mean a stream.
+"Captions at the top" is taken out first, since it names the top and is not
+about the camera. Japanese and Hindi are matched without word boundaries:
+neither puts spaces where `\w` ends.
+
 ### 8.2 Parse order is load-bearing
 
 Each step **strips the text it matched**, so later steps can't misread the
@@ -1649,11 +1996,11 @@ leftovers:
 
 | # | Step | Why here |
 |---|---|---|
-| 1 | **Clip length** (`"between 20 and 40 seconds"`) | Reads identically to a timespan. Getting this order wrong turned a request for 20–40s clips into a single exact cut from 0:20 to 0:40, with ranking skipped entirely. The word `cut` is the app's explicit-span verb, so its presence hands the phrase to the range parser instead |
-| 2 | **Time ranges** (`"14:45 to 15:30"`) | Stripped so `1:30-2:45` can never be mistaken for an aspect ratio later |
-| 3 | **Clip count** (`"5 clips"`) | Stripped so `5 shorts` can't *also* be read as a request for 9:16 |
+| 1 | **Clip length** (`"between 20 and 40 seconds"`) | Reads identically to a timespan. Getting this order wrong turned a request for 20–40s clips into a single exact cut from 0:20 to 0:40, with ranking skipped entirely. The word `cut` is the app's explicit-span verb, so `cut` *straight before a time* (`_CUT_SPAN`: `cut 1:30 to 2:00`, `cut from 90 to 120`) hands the phrase to the range parser instead. Any `cut` used to, and `cut the boring parts` threw the length away. Ranges take a unit on both ends (`30s-60s`) and minutes (`30sec-1min`, `1-2 minutes`). Since v1.31.4 every other form goes through one amount reader (`_AMOUNT`, `_amount()`: `45s`, `1.5 minutes`, `a minute`, `half a minute`, `a minute and a half`) with a **floor** (`more than`, `over`, `at least`, `minimum`, `1 minute+`, `60s or more` → `[v, 1.5v]`), a **ceiling** (`under`, `up to`, `no more than`, `30s or less` → `[0.6v, v]`) or a flat target (`±15%`). Before, `more than a minute` fell through to the "about a minute" rule, 50–70s, and a tester who asked for clips over a minute got every one under it; `2 minutes` and `more than 1 minute` were not read at all. Amounts after `first`/`last`/`whole` (`the first 10 minutes`) or past 240s are about the source and left alone |
+| 2 | **Time ranges** (`"14:45 to 15:30"`) | Stripped so `1:30-2:45` can never be mistaken for an aspect ratio later. Also reports whether a span came after `from`, which step 3 needs |
+| 3 | **Clip count** (`"5 clips"`) | Stripped so `5 shorts` can't *also* be read as a request for 9:16. Then `_span_is_length`: a count of two or more beside exactly one span, not after `from` and no longer than 240s, turns that span into the clip length. `5 clips of 0:30-1:00` is five 30–60s clips; one span can only ever cut one clip |
 | 4 | **Aspect ratio** | Explicit ratios and unambiguous words before loose platform names |
-| 5 | **Layout** | Most specific first: "no webcam"→`center`, "follow my face"→`facetrack`, "webcam on top"/"pip"→`stacked` |
+| 5 | **Layout** | Most specific first: "no webcam"→`center`, "follow my face"→`facetrack`, "webcam on top"/"pip"→`stacked`. Since v1.30.0 in all seven interface languages, see below |
 | 5b | **Kind of video** | "my vlog", "podcast", "tutorial", "stream" — only when exactly one kind is named ([§8.3](#83-what-comes-out)) |
 | 6 | **Webcam corner** | Only read when the phrasing is about *locating an overlay* — "webcam on top" is a layout instruction, not a corner |
 | 7 | **Panel size** | bigger→0.55, smaller→0.30, or explicit `"60%"` |
@@ -1675,10 +2022,11 @@ front-to-back shifts each later cut onto the wrong characters — see
 LayoutSpec(
     layout="stacked",              # stacked | facetrack | center
     aspect_ratio="9:16",           # 9:16 | 4:5 | 1:1 | 16:9
-    webcam_corner="bottom-left",
+    webcam_corner="auto",          # or a corner the words named
     cam_panel_fraction=0.42,       # clamped 0.15–0.75
     face_zoom=5.0,                 # clamped 2.0–12.0
-    num_clips=10,                  # clamped 1–10
+    num_clips=10,                  # clamped 1–100 (MAX_CLIPS)
+    auto_clips=False,              # Auto: clips_for_length(), one per 4 minutes
     match_source_quality=True,
     time_ranges=[],                # [[start, end], …] → skips transcribe + rank
     clip_seconds=None,             # [min, max] → becomes a prompt instruction
@@ -1968,6 +2316,11 @@ limit — a test run on v1.20.0 got 0 of 3 that way. Asking again clip by clip
 only hears the same answer, so the log says instead that the fallback titles
 will not be uploaded as they are, and what to do.
 
+**What the fallback says** (v1.40.1). It used to be the clip's opening line,
+which is what the captions already show. `_own_title()` now takes the title
+the ranking model gave the clip, and the opening line is only used when that
+title is missing or says the same thing.
+
 ### The title is also the filename
 
 `short_01.mp4` tells you nothing in a folder of thirty. Since ranking and SEO
@@ -2067,6 +2420,25 @@ Note `small` on CUDA beats `base` on CUDA. On a GPU the *more accurate* model is
 also the faster one, which matters because model size is the main defence
 against the hallucination described next.
 
+So since v1.33.0 the default is `small`, and the **beam** follows the device
+(`config.whisper_beam`): 5 on a GPU, where it is nearly free, 1 on a CPU,
+where 5 roughly doubles the time. On a three-minute clip on this laptop's CPU,
+`small` went from 68s at beam 5 to 21s at beam 1, and a side-by-side of the
+text changed no word. `LOCAL_WHISPER_BEAM` overrides it. An empty
+`LOCAL_WHISPER_MODEL=` in a `.env` now means the default instead of failing
+the caption pass.
+
+**The language it heard is kept.** When the first transcription detects the
+language itself (probability at least 0.6), it writes it beside the `.srt`
+cache as a `.lang` file, and a cached transcript reads it back. The job keeps
+it as `heard_language`. Each clip's caption pass (`words.py`) then listens in
+that language rather than guessing again from a few seconds of shouting, which
+is how a Spanish stream got Portuguese captions. `words.caption_model()` also
+picks a bigger model for non-English captions, `large-v3-turbo` on CUDA and
+`small` on a CPU, since `base` is weakest outside English;
+`CAPTION_WHISPER_MODEL` overrides it, and a model that fails to load falls
+back to the run's own.
+
 **Language pinning.** The spoken language defaults to `en` rather than
 auto-detect. Whisper re-decides the language on unclear audio, and on a game
 stream — music beds, effects, non-speech — it drifts and then generates fluent,
@@ -2078,13 +2450,44 @@ fallback in [§9](#9-seo-the-packaging-step)), then into the filename on disk.
 
 **Settings that matter:**
 
-- `beam_size=5`
+- `beam_size` 5 on a GPU, 1 on a CPU (above)
 - `condition_on_previous_text=False` — stops Whisper looping a hallucinated
   phrase forward through a long VOD. Note this limits *propagation* of a
   hallucination, not its *occurrence*; language pinning addresses the latter.
 - **VAD off by default.** Voice-activity detection is too aggressive on mixed
   speech/music content — a stream with a game score under the mic loses real
   speech to it. Enable with `LOCAL_WHISPER_VAD_FILTER=true`.
+
+**Long sources go through in slices.** faster-whisper turns the whole audio
+into one spectrogram before it decodes a word: 201 complex64 bins every 10 ms,
+about 0.58 GB per hour on top of the samples. A tester's 32-hour stream asked for
+`(1, 11583259, 201)` in a single array, 17.3 GB, and died with
+`ArrayMemoryError` on every retry. Since v1.31.6, a source longer than 45 minutes
+(`SLICE_SECONDS * 1.5`) is cut into 30-minute slices. `_read_slice()` has ffmpeg
+seek to each one and pipe it out as 16 kHz mono `s16le`, so Python never holds
+more than one slice. Segment times are shifted by the slice's start. Each
+finished slice goes into `<video>.partial.json` beside the cache, so a crash or
+a stop resumes at the next slice. The file is deleted once the `.srt` is
+written, and it is ignored if the slice length, model or duration differ. On
+that stream, a 30-minute slice from hour 20 peaked at **1.6 GB** for the whole
+process, and the run took 169s on the CPU with `small`. Shorter sources go
+through in a single pass.
+
+**ffmpeg reads the sound, never PyAV.** Given a file name, faster-whisper opens
+it with PyAV, whose wheels carry x264 and x265. Those are GPL and can't go inside
+the app under its licence. So `read_audio()` has ffmpeg, a separate program,
+decode the track, and Whisper is handed the samples. faster-whisper still imports
+`av` as it loads, so `whisper_model_class()` puts an empty module in its place.
+The builds exclude the real one.
+
+**An imported `.srt`** goes in through that same cache. `local/srt_import.py`
+reads the looser files other tools write (dots for commas, no hours, styling
+tags, UTF-16), refuses text it cannot decode rather than guess a code page, checks
+the times against the video's length, and writes it beside the uploaded copy in
+the cache's own shape. It also deletes that video's saved ranking, which is
+matched on length and not on words. An `.srt` names no language, so
+`words.hear_language()` has Whisper listen to up to five 30-second samples and
+stops once two clearly agree.
 
 **The cache** is an `.srt` written next to the video, validated by modification
 time (`cache_mtime >= source_mtime`). SRT rather than JSON because it's a format
@@ -2110,6 +2513,15 @@ two-second wait.
 So `POST /api/jobs` **only ever enqueues and returns an id**. The browser follows
 progress separately over server-sent events. The request never blocks on the
 pipeline.
+
+The one thing it checks first is that an LLM key is set (`_require_llm_key()`,
+using `user_config.has_llm_key()`). Ranking is the first stage that needs one,
+and it comes after the download and the transcription, so a keyless run used to
+spend many minutes and then fail with *"GEMINI_API_KEY is not set"*. Now it is
+refused with **428** before any work. The page reacts to that status, not the
+words: it opens the key setup panel and puts the cursor in the key box.
+`/retry` and `/continue` do the same check; `/retry?clips_only=true` doesn't,
+since re-rendering clips already ranked needs no ranking.
 
 ### 11.2 One worker, on purpose
 
@@ -2170,6 +2582,13 @@ render reporting `3/5` moves the bar correctly without any coupling.
 Progress is monotonic (`max(job.progress, …)`), so a late-arriving line can never
 make the bar jump backwards.
 
+Since v1.36.0 two stages can be printing at once: the video downloads behind
+transcription (§5, *Sound first*). Each would take the bar for its own stage
+in turn, so while `job._download_behind` is set the download's lines go to the
+log only. Once transcription is done it reads `"waiting"`, and the download's
+percentage moves the message ("Transcribed - waiting on the video download
+62%"), not the stage.
+
 ### 11.4 Streaming it to the browser
 
 ```python
@@ -2224,7 +2643,7 @@ the app has, so there are two layers.
 **Automatic.** `JobStore._attempt()` wraps the download, transcription and
 ranking: `STAGE_ATTEMPTS` (3) tries, 5s then 15s apart, each retry printed to
 the run's log with the reason. `_is_permanent()` short-circuits errors trying
-again cannot fix — an invalid API key, a spent daily quota, a private or
+again cannot fix — an invalid or missing API key, a spent daily quota, a private or
 unavailable video, a local file that is not there — because retrying those
 only delays the same message. Rendering is per clip: `_render()` renders the
 batch, then gives each clip that failed `CLIP_ATTEMPTS` of its own, under its
@@ -2294,6 +2713,17 @@ because a new span is new words.
 span, same edit, with the corrected words passed in, so nothing is transcribed
 again (§7.7).
 
+**Re-rendering in the background.** Marking the webcam or changing the words
+across the top does not hold the request open. `STORE.rerender_clips(job,
+files)` flags those clips `rerender` and queues the job in `clips` mode;
+`_execute_clips` renders exactly the flagged ones from the source, carrying
+over everything set by hand (`frame`, `caption_y`, `cam_mark`, `heard_words`,
+`caption_words`, `overlay_text`, `overlay_mode`, `music_track`, `reaction`,
+`text_layers`, `zooms`), deletes the
+superseded file and clears the flag. A webcam marked "for every clip" is saved
+on `job.spec.cam_mark` and every other clip's own mark is cleared, so the
+run's mark wins for all of them.
+
 ### 11.8 Security posture
 
 The app binds `127.0.0.1` and has **no authentication**, which is correct for a
@@ -2339,18 +2769,48 @@ saves re-transcribing hours of audio.
 It refuses to run while a job is in flight (409), since the source that job is
 reading is exactly what would be deleted.
 
+**Deleting a whole run** (`DELETE /api/jobs/{id}`, `JobStore.delete`) is the
+other half, asked for by a tester who paused a run, gave up on it and had to
+find what it left by hand. It removes the run's folder, only when that folder is
+inside the clips folder or holds the run's own `job.json`, and the run's
+download with everything named after it (the `.srt`, the ranking checkpoint,
+`.part` pieces), only when the download is in the app's own `output/` folder and
+no other run was made from it. A video picked from the user's disk is never the
+app's to delete. A clip open in the player is locked on Windows; then the
+delete says so instead of reporting success over a half-deleted folder.
+
+### 11.10 Shutting down when the clips are done
+
+Asked for by someone who starts a long video at night. A box under the
+progress bar sets `STORE.power_off_when_done` through `POST /api/power-off`.
+It lives in memory only and is used once, so an app opened tomorrow cannot
+power the PC off because of a box ticked tonight.
+
+`_power_off_if_asked()` runs after the queue's `task_done()`, so
+`unfinished_tasks` says whether another run is waiting. Nothing happens until
+the last one is over. A run that ended `done` or `error` counts; one that was
+stopped does not, because somebody pressed Stop, so somebody is at the PC.
+
+`webapp/power.py` never powers off immediately. On Windows it runs
+`shutdown /s /t 60` with a comment saying why, so Windows shows its own warning
+and `shutdown /a` (the app's **Keep it on**, `POST /api/power-off/cancel`)
+takes it back. On macOS (`osascript ... shut down`, which lets an app with
+unsaved work object) and Linux (`systemctl poweroff`) the app waits the minute
+itself on a timer that Keep it on cancels. The page asks `GET /api/power-off`
+when a run ends, to show the button while the countdown runs.
+
 ---
 
 ## 12. The frontend
 
-`webapp/static/` — four files, ~10,000 lines, **no framework, no build step.**
+`webapp/static/` — four files, ~11,400 lines, **no framework, no build step.**
 
 | File | Lines | What |
 |---|---|---|
-| `index.html` | 1,014 | Full page markup + an inline SVG sprite sheet |
-| `app.js` | 4,296 | All behaviour, plain DOM, no dependencies |
-| `i18n.js` | 2,279 | The interface in seven more languages, keyed by the English |
-| `style.css` | 2,757 | Design system in CSS custom properties |
+| `index.html` | 1,114 | Full page markup + an inline SVG sprite sheet |
+| `app.js` | 4,826 | All behaviour, plain DOM, no dependencies |
+| `i18n.js` | 2,461 | The interface in seven more languages, keyed by the English |
+| `style.css` | 3,022 | Design system in CSS custom properties |
 
 **The stylesheet is served inside the page.** `GET /` reads `index.html` and
 replaces its `<link rel="stylesheet">` with the contents of `style.css`
@@ -2384,7 +2844,7 @@ system rather than a pile of separate animations.
 masthead        search box (paste a link) · file picker · Create · folder · settings
 guide rail      Create · Your clips · Settings · Clips folder · Upload to YouTube
 main
- ├── setup panel        first-run only: provider + API key
+ ├── setup panel        provider + API key: on first run, and again if a run is started without one
  ├── chip bar           clickable example phrases
  ├── 1 Source           drag-drop zone / URL / channel grid
  ├── 2 What to make     the layout prompt + aspect toggle
@@ -2398,7 +2858,7 @@ main
                         (each card: rank, score, four score bars, the reason)
 player overlay   video + control rail + trim, captions, frame and SEO panels
 mini player      persists while you scroll
-drawer           settings: provider, model, budget meters, logo, Pexels key,
+drawer           settings: provider, model, budget meters, logo, B-roll keys,
                  save location, cleanup
 ```
 
@@ -2417,8 +2877,10 @@ function promptChanged() {
 
 async function refreshPreview(useModel = true, tries = 0) {
   const seq = promptSeq;
+  const ask = ++previewSeq;
   const d = await api("/api/layout/preview", json("POST", {…, use_llm: useModel}));
   if (seq !== promptSeq || (!useModel && modelSeq === seq)) return;  // stale
+  if (ask !== previewSeq) return;                // a newer request went out
   drawPreview(d.spec, d.summary, d.notes, d.warning);
   if (d.reading) setTimeout(() => refreshPreview(true, tries + 1), 4000);
   else drawReply(d.reply);
@@ -2431,7 +2893,12 @@ Four things to notice:
   while typing; the model's at 1.3s idle reads the whole message and answers
   in the reply bubble under the box. `promptSeq` drops any answer to a prompt
   that has since changed, and a late keyword answer never overwrites the
-  model's.
+  model's. `previewSeq` drops any answer that isn't the newest request's,
+  whatever the prompt. The caption chips, the swatches and the boxes each ask
+  again without touching the prompt, and while the model is reading, an
+  answer can take up to 15 seconds. Before v1.39.1 an answer to an older
+  click could land after a newer one and draw the older choice back. The
+  captions section looked frozen.
 - **Debounced**, so typing doesn't fire a request per keystroke.
 - **The parse happens server-side** — `POST /api/layout/preview` runs the *same*
   `parse_layout_prompt()` the real job will run. There is no duplicated parsing
@@ -2472,14 +2939,37 @@ phrases the parser already understands.
 ### 12.5 Following a job
 
 ```js
-es = new EventSource(`/api/jobs/${job.id}/stream`);
-es.onmessage = (ev) => onUpdate(JSON.parse(ev.data));
-es.onerror = () => {
-  // The stream drops when the job ends; fall back to one direct read.
-  es.close();
-  fetch(`/api/jobs/${job.id}`).then(r => r.json()).then(onUpdate).catch(() => {});
-};
+function listen(id, misses) {
+  if (es) es.close();
+  const stream = new EventSource(`/api/jobs/${id}/stream`);
+  es = stream;
+  const again = (n, wait) => setTimeout(() => { if (es === stream) listen(id, n); }, wait);
+  stream.onmessage = (ev) => { misses = 0; onUpdate(JSON.parse(ev.data)); };
+  stream.onerror = () => {
+    stream.close();
+    fetch(`/api/jobs/${id}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((s) => {
+        if (!s || es !== stream) return;
+        onUpdate(s);
+        if (["running", "queued"].includes(s.status)) again(0, 2000);
+      })
+      .catch(() => { if (misses < 30) again(misses + 1, 4000); });
+  };
+}
 ```
+
+The stream closes when the job ends, and one direct read picks up the last
+word. But it also drops when the PC sleeps or the connection blips, with the
+run still going. Until v1.29.5 the page stopped listening there, and sat on a
+frozen bar for the rest of a render that was working fine. Now the direct read
+decides: a run it says is still `running` or `queued` is listened to again.
+
+`es === stream` is how a stale retry knows to give up. `finish()` and
+`stopped()` set `es` to null and a newer run replaces it, so the check reads as
+"nobody has moved on from this run yet". When the server itself doesn't answer
+(it may be waking up with the PC) the page tries again every four seconds, for
+two minutes and no longer.
 
 `onUpdate()` writes the stage label, the percentage, a `scaleX()` transform on
 the bar (transform, not width — it's GPU-composited and doesn't trigger layout),
@@ -2536,6 +3026,16 @@ scorecard's bars (Hook, Moment, Energy and Pace, plus Look when the frames
 were checked and Chat when the stream's chat could be read) and the model's
 one-line reason (§7.8), and the score
 badge takes its grade's colour.
+
+Along the bottom of the thumbnail, the chips and the duration share one flex
+row (`.tbar`), so the duration always keeps its own space. `cardFlags()` lists
+the chips by priority: *no title yet*, the views (or *on YouTube*), the game
+it's filed under, *muted*, then what the edit did. The row is one chip tall
+and clips its overflow, so a chip that doesn't fit wraps onto a hidden second
+line and drops out whole. That keeps the order meaningful, and nothing gets
+squeezed onto two lines or slides under the duration. The game chip is capped
+at just over half the row, so a long name shortens with an ellipsis instead of
+disappearing. Hovering the row lists every chip.
 
 ### 12.7 The player and trim editor
 
@@ -2622,29 +3122,82 @@ Each renderer takes `frame` and reports how it framed the clip, and
 | `stacked`, webcam found | the gameplay panel (full height) | only `game_x` moves; the webcam is still found |
 | `stacked`, camera fills the frame | the whole picture | handed to `facetrack` with the frame |
 | `stacked`, no webcam | the whole picture | the fallback crop moves |
+| `stacked`, 16:9 output or an upright source, no webcam marked | the whole picture | not split (`framing.can_split`); handed to `facetrack` with the frame |
 
 The editor needs the stacked layout's decision (which panel, where the webcam
 was), and clips from before this kept nothing. For those, `_frame_geometry`
 runs `locate_webcam` again over the clip's span, which takes a few seconds,
 once.
 
+**Marking the webcam.** The automatic search (`locate_webcam`) misses
+overlays with borders, odd sizes or a background that matches the game. The
+frame editor's second mode lets the box be drawn over the webcam itself.
+`framing.normalise_cam` stores it as fractions of the source (at least 3% each
+way), and `framing.cam_crop` turns it into the face panel's crop, padded out
+to the panel's aspect so the face is not stretched. A clip's own `cam_mark`
+wins over the run's.
+
 Captions set by hand are clamped to 25–88% of the height. The hook line sits
 across the top for the first seconds of every clip, and a caption dragged up
 there would sit on it. `Plan.caption_height()` is the one place autoedit asks
 where captions go, so the emoji move with them.
 
+### 12.7b Copying a look — `style_match.py`
+
+"Give it an example video to copy" turns into the settings the app already
+has, so nothing new is rendered differently and the result is visible on the
+switches. `POST /api/style/match` takes a link (downloaded at 720p into the
+upload folder's `examples`) or a path `/api/upload` returned; any other local
+path is refused, since this reads the file and sends frames of it to a model.
+`match()` measures what needs no model: the length, cuts from ffmpeg's
+`scene` score (above 0.32), words a minute and the share of silence from a
+Whisper word pass. A cut every 3 seconds or faster means punch-ins; 165+ words
+a minute or under 12% silence means pause cuts. Five frames at 768px then go
+to `call_vision_llm` with a JSON-only prompt listing the exact options
+(styles, fonts, positions, sizes), and `read_look` keeps only answers that
+name something this app has. If no provider can see, the measurements stand
+and `why_not` says so. The page applies the result to `editChoice`, skipping
+fields the prompt's words own, and keeps saved looks in `localStorage` per
+profile.
+
+### 12.7c Posting to TikTok and Instagram — `webapp/post_plan.py`
+
+Neither platform can be posted to from a desktop app: TikTok's Content Posting
+API forces `SELF_ONLY` until an app passes its audit, and Instagram's Graph API
+needs a Business account and a public URL to fetch the video from. So the
+Boost panel's two tabs end in a kit. **Post it** copies the caption with any
+hashtags it does not already contain (the page owns the clipboard), and
+`POST …/post-kit` selects the file in the file manager and opens the
+platform's upload page, looked up by name in `post_plan.PLATFORMS`, never sent.
+**Remind me** stores `{job, file, title, platform, at}` in
+`post_plan.json` in the settings folder; a daemon thread started at launch
+checks every 30 seconds and raises a desktop notification (`notify.send`) for
+anything due, marking it `told`. One that came due while the app was closed is
+raised at the next launch. Entries a week past their time are dropped.
+
 ### 12.8 Settings drawer
 
 Reads `/api/settings` and `/api/usage` to render:
 
-- Provider switcher (Gemini / OpenAI) — offering a switch rather than asking for
-  a key that's already on disk
+- **Channel profile** — pick, add, rename, remove (`profiles.py`). Switching
+  reloads the page, so every panel below is read again for that channel. The
+  welcome card keeps a `sessionStorage` note that it has been shown, so that
+  reload is not taken for a launch. Before v1.29.2 it reopened on every switch.
+  With two or more profiles, a chip in the masthead (`#profChip`) names the
+  active one and opens this section
+- Provider switcher (the first other provider with a key on disk) — offering a
+  switch rather than asking for a key that's already on disk
+- Spare Gemini keys, and an OpenRouter model box that takes any model ID
 - Model picker, with each Gemini model's **free-tier daily allowance shown next
   to it**. The allowance differs enormously (20/day on one, 1000 on another), and
   picking wrong is the difference between a working afternoon and a paid API. The
   choice is made with the number in view.
 - **Your logo** — upload (PNG or JPEG), a thumbnail, remove, and which corner
-- **B-roll** — the Pexels key, with a button to the page that hands one out
+- **Post to your channel** — every connected YouTube channel with its picture,
+  name and handle, **Make default** and **Disconnect** on each, and **Connect
+  another channel** ([§16d](#16d-posting-a-clip-to-youtube))
+- **B-roll** — the Pexels key and the Pixabay key (the fallback), each with a
+  button to the page that hands one out
 - **Budget meters** — requests used today vs the daily cap, and time until reset
 - Save-location picker and the disk cleanup scanner
 
@@ -2668,6 +3221,91 @@ switch that looks broken and one that explains itself.
   paste, plus the channel grid — four ways in.
 - **Usage refreshes after every run** — including failed ones, which is exactly
   when knowing what's left matters most.
+- **A festival greeting on its days only** — `FESTIVE` in `app.js` maps a
+  festival to the exact dates it runs, checked against the user's own clock at
+  launch. On those dates the welcome card gets a garland, lamps and a short
+  note (Diwali, 7–8 November 2026). The dates carry the year because Diwali
+  moves every year, so an old build never greets anyone on the wrong day.
+  `?festive=diwali` shows it on any date, for screenshots.
+
+### 12.10 Asking for feedback
+
+2,600 downloads had produced four GitHub issues, because the only way to say
+anything needed a GitHub account and nobody goes looking for a feedback link.
+So the app asks, and makes answering as short as it can be.
+
+**When.** `feedbackCountRun()` is called from `finish()` for each run that made
+clips, and the count lives in `localStorage` under `clipmint.feedback`. On the
+1st, 4th and 10th such run the ask becomes *due*, and `closePlayer()` shows it.
+That moment is chosen: the player opens on the best clip as soon as a run ends,
+so closing it means the user has just watched what the app made. An ask the
+instant a render finishes would come before they know the answer. Picking any
+way to answer sets `done` and it never asks again. The app cannot tell whether
+the form was submitted, and asking someone who just tried is how you lose them.
+
+**The card.** Since v1.41.0 `#fbStrip` sits above the clips after *every* run that made some,
+whether or not the user has answered before: a run that went wrong is news
+each time. It asks what crashed, looked off or annoyed them, or what they would
+add. They pick *Something went wrong*, *I have a suggestion* or *They came out
+good*, type, and the form opens with their words in the matching question
+(`FEEDBACK_TEXT_FIELDS`). The x, or answering, hides it until the next run.
+*Buy me a coffee* sits beside the three. People who had clips before are
+counted as having used it (`feedbackHadClips()`, from `loadLibrary()`).
+
+A run that fails makes no clips to sit above, so `askAboutFailure()` moves the
+same card into `#fbFail`, under the error, with the error already typed and
+the account name taken out of any path in it. A run the user stopped does not
+ask. Links stop opening on Windows a little past 2,000 characters, so
+`feedback_url()` shortens what will not fit, and the page then copies the whole
+text and says so.
+
+**One tap.** The dialog leads with five stars. A star calls
+`/api/open-feedback?rating=N`, and `feedback_url()` builds a Google Forms
+pre-fill link (`usp=pp_url` plus the rating's and the OS question's
+`entry.` IDs), so the person lands on a form with half of it already answered
+and only has to press Submit. The server builds the address, the same rule as
+`EXTERNAL_LINKS`: nothing the page sends can steer which site opens.
+
+**Nothing is sent by the app.** Both routes open the browser: the form, or
+GitHub's issue chooser, which offers review, bug and idea templates
+(`.github/ISSUE_TEMPLATE/`) and links back to the form for people without an
+account. That keeps the privacy policy's "no server" true.
+
+### 12.11 Asking people to follow along
+
+7,600 downloads had produced 21 GitHub followers. The links were on the
+welcome card from the start, as tiles that named a site and a handle and asked
+for nothing. Since v1.32.1 they ask: the card says why in one line, and the
+tiles read *Subscribe on YouTube*, *Follow on GitHub*, *Connect on LinkedIn*.
+The YouTube tile opens `author-subscribe`, the channel with `?sub_confirmation=1`,
+so YouTube's own subscribe prompt is already open when the browser arrives.
+
+A strip above the clips (`#followStrip`) asks again from the first run that
+made clips, beside the feedback strip, at the moment the app has just worked.
+State lives in `localStorage` under `clipmint.follow`: any follow button, in the
+strip or on the welcome card, sets `done` and ends it for good; the x snoozes
+it for 30 days. Discord does not count, since it is a server to join and not
+the author to follow. Nothing here touches the clips: no watermark, and no
+links put into the titles or descriptions people upload.
+
+8,000 downloads later the channel was still short of 1,000 subscribers, and
+the strip is easy to scroll past. Since v1.37.0 every run that makes clips
+also opens a card of its own (`#subscribe`), *Your clips are ready*, about two
+seconds after `finish()` has the best clip playing in the mini player. Its one
+button opens `author-subscribe`. *Not now* or Esc closes it until the next run;
+Subscribe sets `done` under `clipmint.subscribe` and ends it for good, and also
+ends the strip, since the app cannot tell whether the person went through with
+it and asking someone who just did would only lose them. It never opens over
+the feedback card or the welcome card, and the feedback card closes it if both
+fall due. It asks and offers nothing in return: every feature works whatever
+the person picks, which keeps it inside the promise in PRIVACY.md that the
+app never rewards subscribing.
+
+The same card has a second, quieter row, *Buy me a coffee* (`#subCoffee`). It
+opens `donate` and closes the card, but sets nothing: a coffee is not a
+subscription, so the subscribe ask carries on as before. **Support ClipMint**
+in the sidebar (`#gSupport`) opens the same page at any time. Until then the
+only ways to it were an unlabelled heart in the top bar and the welcome card.
 
 ---
 
@@ -2822,7 +3460,7 @@ four minutes, more requests to Google will not help either. Somewhere else will,
 because its capacity has nothing to do with Google's. So there is a ladder:
 
 ```
-gemini  →  groq  →  openai
+gemini (key 1 → key 2 → …)  →  groq  →  openrouter  →  ollama  →  custom  →  openai  →  anthropic
 ```
 
 **Free before paid**, so failing over cannot quietly start spending money.
@@ -2830,6 +3468,11 @@ gemini  →  groq  →  openai
 configured, and `_next_provider()` walks it and returns `None` when nothing is
 left — which is what stops `call_local_llm()` recursing forever when there is no
 fallback to reach.
+
+Gemini was missing from `_LADDER` until v1.40.1. Someone who had chosen Groq, ran
+out, and added a Gemini key had it saved and never tried. Replacing a Gemini key
+also calls `usage.forget()`, since "spent for today" was said of the old key.
+Each Groq call now times out after two minutes instead of the SDK's ten.
 
 It fires on **two** distinct conditions, and telling them apart is the point:
 
@@ -2851,6 +3494,149 @@ a failed run.
 
 The switch is process-sticky — no point asking the spent provider again on every
 remaining chunk — and `reset_fallback()` clears it at the start of each new job.
+A run also remembers every provider it has given up on (`_given_up`), so two
+free tiers that are both failing cannot hand the run back and forth for ever:
+each is tried once, then the real error surfaces.
+
+**A run on Ollama never leaves Ollama** (v1.32.0). People pick Ollama to keep
+the transcript on their own computer. A tester with a Groq key saved for other
+days saw a slow local model hand the rest of the run to Groq, which broke that
+promise without asking, and the switch read as the app changing provider by
+itself. So `_next_provider()` returns `None` when the chosen provider is
+`ollama`: the run stops with Ollama's own error and **Try again** resumes from
+the checkpoint. A request that runs out its 30 minutes says so, and suggests a
+smaller model, rather than reporting that Ollama isn't running.
+
+**Every Gemini call has a deadline** (v1.32.0). `google-genai` waits forever by
+default, so a connection that went quiet without dropping raised nothing and
+the retries never started: a one-hour video was still on one chunk a day later.
+`_gemini_client()` builds every client with an `HttpOptions.timeout` (30
+seconds for the settings page's probes), so a stall fails as a timeout and is
+retried like any other blip. The deadline was 10 minutes until it was measured:
+a real ranking chunk answers in 5-20 seconds, but one identical call sat 12.5
+minutes, so each stall cost a run ten minutes of nothing. It is now 2 minutes.
+
+**Every rung fails over the same way, and the last error says what came
+first.** Until v1.31.3 OpenAI was the exception: `call_local_llm()` called it
+bare, so a refused OpenAI key ended the run even with Groq set up beside it.
+That met a second problem in the field. People pasted a Gemini key with OpenAI
+selected, the save accepted it, and the run only failed later, when Gemini was
+busy and the ladder reached OpenAI, as `401 Incorrect API key provided: AQ.Ab8…`.
+A message naming a provider they never chose, about a key they had already
+checked, so they swapped their Gemini key again and again. Three things changed:
+
+- `config.key_owner()` reads whose a key is from how it starts (`AIza` and
+  `AQ.` are Google's, `gsk_` Groq's, `sk-or-` OpenRouter's, `sk-ant-`
+  Anthropic's, any other `sk-` OpenAI's). Saving a key under the wrong provider
+  is refused with the provider to choose instead; keys that start some other
+  way are still accepted, since refusing a good key is worse.
+- On the ladder, `_key_usable()` skips a provider whose saved key is plainly
+  someone else's, and logs it once.
+- `_next_provider()` records why each provider was left (`_failures`), and
+  `_final_error()` puts that history into the last error: "OpenAI refused the
+  API key saved for it (AQ.Ab8…ogxQ). That key is from Google Gemini, saved under
+  OpenAI by mistake…", or "Google Gemini failed: 503… OpenAI was not tried: the
+  key saved for it is from Google Gemini". "refused the api key" is in
+  `jobs._PERMANENT`, so the stage is not retried three times first.
+
+**A 403 is not a bad key.** Until v1.31.4 `_is_auth_error()` counted the
+`openai` client's `PermissionDeniedError` as a refused key, so a tester whose
+Groq and OpenAI both answered 403 was told to check an OpenAI key that worked.
+A 401 means the provider does not know the key. A 403 means it read the key
+and still said no: Groq answers a bare "Forbidden" to countries and networks it
+does not serve, OpenAI sends `unsupported_country_region_territory`, and a key
+without access to the chosen model gets a 403 as well. `_is_blocked()` now
+catches 403s first, and `_blocked_message()` quotes the provider's own words
+and names the fix: another model, another network, or a provider that does not
+block by region (OpenRouter, or Ollama on the computer itself). Its messages
+contain "turned down the request", which is in `jobs._PERMANENT`.
+
+**OpenRouter** joined in v1.29.0, the same way Groq did: the `openai` client with
+`base_url` at `openrouter.ai/api/v1`. Its default model is `openrouter/free`,
+OpenRouter's own router across whichever free models are up, so it never bills.
+It sends no `response_format`, because the router may land on a model without a
+JSON mode, and every caller already digs the object out of plain text.
+
+**Claude** joined in v1.30.0, asked for by a tester ([#17](https://github.com/kleZ799/clipmint/issues/17)).
+It is the first provider that could not borrow the `openai` client: Anthropic's
+Messages API is its own shape, so `_call_anthropic()` uses the `anthropic`
+package, which is one more thing in the build. Four things about it differ from
+the others, each because the API says so:
+
+- **No `temperature`.** The current Claude models reject one. Depth is set with
+  `output_config.effort`, sent as `medium` because the default is not the same
+  on every model.
+- **It is streamed**, and the finished message collected with
+  `get_final_message()`. Thinking counts against `max_tokens` (32,000 here, as
+  on Gemini 3.x), and a ranking chunk can take longer than a plain request is
+  allowed to stay open.
+- **A request can be declined.** That arrives as a normal answer with
+  `stop_reason: "refusal"`, not as an error, so it is checked before the text
+  is read and raised as one. The request also asks Anthropic to re-run a
+  declined request on another of its models (`fallbacks: "default"`), which
+  every model here supports but Haiku.
+- **It has no free tier**, so it sits last on the ladder, after OpenAI, and the
+  model picker shows a price where Gemini's shows a daily allowance.
+
+Frames go to it as base64 image blocks, twenty to a request like Gemini and
+OpenAI. Adding it turned up a small old bug: `usage.daily_limit()` read
+OpenAI's cap for every provider that was not Gemini.
+
+**Custom** joined in v1.38.0: any service that speaks OpenAI's API, such as
+DeepSeek or a self-hosted server. `call_custom_llm()` is the `openai` client again,
+with the address, key and model the person typed (`CUSTOM_BASE_URL`,
+`CUSTOM_API_KEY`, `CUSTOM_MODEL`). It doesn't ask for JSON mode, because not every
+compatible service accepts it and every caller already pulls the JSON out of plain
+text. `_check_custom()` sends one tiny request before anything is saved, so a wrong
+address fails in Settings and not an hour into a run. It sits ahead of OpenAI on
+the ladder because the person set it up themselves, and it is asked about text
+only: frames go to the next provider that can see.
+
+**Ollama** joined in v1.31.0, asked for in [#20](https://github.com/kleZ799/clipmint/issues/20):
+open models on the user's own computer, with no key and nothing uploaded. It
+talks to Ollama's **native** API (`/api/chat`) with `requests`, not to its
+OpenAI-compatible endpoint, for one reason: only the native API takes
+`num_ctx`. Ollama runs every model in a 4k-token window unless asked, and
+silently drops the start of a longer prompt. A ranking chunk is 6–7k tokens and
+its instructions are at the top, so through the compatible endpoint a run would
+"work" while ranking with no idea what it was asked. `OLLAMA_NUM_CTX` defaults
+to 16,384. Other differences:
+
+- **Set up means a model is chosen.** There is no key, so `OLLAMA_MODEL` plays
+  the key's part in `has_llm_key()`, and Settings checks the server is up and
+  the model is pulled before saving. Having Ollama installed is not enough to
+  join the fallback ladder: someone running it for something else has not asked
+  for it to rank clips.
+- **On the ladder after the free cloud providers, before the paid ones.** It is
+  free, but an 8–14B model ranks a long transcript worse and slower than Gemini
+  or Groq, so it is a backstop for them and the thing that keeps a fallback from
+  starting to bill.
+- **Output is held to JSON** with `format: "json"`, which small models
+  otherwise drift out of.
+- **Frames go to a model that can see.** `/api/show` reports each model's
+  capabilities, so the vision call uses `OLLAMA_VISION_MODEL`, else the chosen
+  model if it can see, else the biggest pulled model that can. Ollama attaches
+  a message's images beside its text rather than inside it, and the judge
+  interleaves them ("CLIP 2: its four frames follow"), so each text part opens a
+  message and the frames after it ride on that message.
+- **Long timeouts.** A chunk on a laptop GPU, or on the CPU, can take minutes;
+  the call waits up to 30. A model that was never pulled fails the run at once
+  instead of being retried.
+
+`OLLAMA_HOST` is the variable Ollama itself reads, so it is honoured as is, and
+the listening forms people put there (`0.0.0.0`, `0.0.0.0:11434`) are turned
+into an address that can be connected to.
+
+**Spare Gemini keys** (`GEMINI_EXTRA_KEYS`, one per line) come before any other
+provider. Each Google project has its own free day, so a second key is a second
+day's worth. `call_gemini_llm()` tries the keys in order: a per-day 429 or a
+refused key raises `_KeySpent` out of the retry loop, the key is marked spent
+for today (`_spent_keys`, keyed by Pacific day, model and the key's last eight
+characters), and the next is tried. Only when every key is spent does it raise
+`DailyQuotaExceeded` and mark the model exhausted in the ledger. With spares
+configured, that ledger mark is not trusted on its own, since it may predate a
+spare added since; a spent key answers its 429 at once, so checking costs one
+fast request.
 
 Two Gemini-specific details:
 
@@ -2879,7 +3665,8 @@ Each guards a different expense:
 | Job manifest | `shorts/<id>/job.json` | — | Clips becoming invisible after a restart |
 | Gemini model list | in-process, 600s | — | A network round trip on every settings load |
 | Words heard per clip | `heard_words` in `job.json` | the clip's span | Listening to a clip again to fix its captions |
-| B-roll footage | `output/b-roll/<query>-<id>.mp4` | Pexels video id | Downloading the same stock clip twice |
+| B-roll footage | `output/b-roll/<query>-<id>.mp4` (`pixabay-<query>-<id>.mp4` from Pixabay) | Pexels or Pixabay video id | Downloading the same stock clip twice |
+| Pixabay searches | `output/b-roll/pixabay-search/<hash>.json` | the search words, for 24 hours | Asking Pixabay the same search twice in a day |
 | Chat replay | `output/<stem>.chat.json` | the source file, and `CACHE_VERSION` | Fetching a big stream's chat again — minutes and hundreds of MB, kept as one number per second. A video with no chat is cached as such |
 
 ### The workflow this enables
@@ -2915,8 +3702,9 @@ is what makes the published build need nothing installed. Hidden imports cover
 everything PyInstaller's static analysis can't see:
 `webview.platforms.edgechromium`, `faster_whisper`, `ctranslate2`, `cv2`,
 `google.genai`, `yt_dlp`, and the uvicorn loop/protocol/lifespan modules.
+`av` is excluded for its licence (see Transcription), and
 `torch`, `matplotlib`, `tkinter` and `pytest` are excluded to keep size down
-(about 224 MB with ffmpeg as of v1.19.1; ffmpeg is roughly 67 MB of that). The webview backend is the one hidden
+(about 204 MB with ffmpeg as of v1.41.0; ffmpeg is roughly 67 MB of that). The webview backend is the one hidden
 import that differs per platform, and each is unavailable on the others.
 
 **Where `./bin` comes from on a release.** Each release job downloads a static
@@ -2930,6 +3718,14 @@ growing wait. Both halves came from real failures: v1.11.0's Linux build died
 in `tar` on an error page served in place of the archive — which curl's own
 `--retry` never saw, because the response looked like success — and v1.11.1's
 sat for forty minutes on a transfer that had stalled without failing.
+
+Retrying one host doesn't help when that host stays broken. For v1.40.1
+johnvansickle.com answered all five attempts with a web page, and the release
+went out without its Linux download until the job was run again. So the Linux
+job now takes turns between it and a fixed, checksummed copy on GitHub
+(eugeneware/ffmpeg-static). The Mac job alternates with ffmpeg.martin-riedl.de,
+and the Windows job with the gyan.dev author's own GitHub copy (GyanD/codexffmpeg),
+also checksummed. Windows matters most: the other two jobs wait for it.
 
 **Every fetched ffmpeg has to burn a caption.** Captions need ffmpeg built with
 libass, and a build without it fails quietly: the edit keeps each plain clip
@@ -3022,6 +3818,18 @@ dynamic linker reads `LD_LIBRARY_PATH` once, at exec. Windows can call
 what `transcriber.py` does; Linux has no equivalent, so bundling them would add
 two gigabytes CTranslate2 could never load.
 
+**Programs it starts get the host's environment, not the build's.** The
+bootloader points `LD_LIBRARY_PATH` at the unpacked libraries so the app can
+load its own copies. Every child process inherits that. So xdg-open started
+Firefox against ClipMint's libraries, and Firefox died before it opened a
+window, while `webbrowser.open` still reported success. Every link button did
+nothing (#42). PyInstaller saves the earlier value as `LD_LIBRARY_PATH_ORIG`.
+`webapp/opener.py`'s `host_env()` puts that back, or removes the variable if
+there was none, for everything outside the bundle the app starts: the browser
+and the file manager through xdg-open, `notify-send`, `kdialog`, `zenity` and
+`systemctl poweroff`. The bundled ffmpeg keeps the build's environment, since
+those libraries are the ones it was packed with.
+
 **libGL is the one thing not in the box.** OpenCV links against
 `libGL.so.1`, and PyInstaller deliberately does not bundle graphics libraries —
 correctly, since the right one belongs to the host's driver stack. Any desktop
@@ -3088,12 +3896,29 @@ themselves and loading the same models is how a slow start becomes a *failed*
 one.
 
 ```python
-LOCK_PORT = 50507
-s.bind(("127.0.0.1", LOCK_PORT))   # SO_REUSEADDR deliberately NOT set
+LOCK_MUTEX_NAME = "Local\\ClipMint-single-instance"   # Windows
+LOCK_PORT = 50507                                      # macOS and Linux
 ```
 
-Binding a fixed port and holding it for the process lifetime is the mutex.
-Windows refuses the second bind, and that refusal *is* the lock.
+On Windows the lock is a named mutex: `CreateMutexW` reporting
+`ERROR_ALREADY_EXISTS` means another copy holds it, and Windows releases it
+when that copy exits, however it exits. It used to be a bound port, and that
+broke on machines where Hyper-V, WSL2 or Docker had Windows reserve the port
+range containing 50507: the bind was refused with *access denied*, and every
+launch said "already running" with no copy running (issue #30).
+
+macOS and Linux still bind the port and hold it, and only *address in use*
+counts as another copy. On either platform, a lock that cannot be taken for any
+other reason lets the app start without it — a second copy is a nuisance, an
+app that refuses to open is a dead end.
+
+The lock only works if the copy holding it actually ends when its window
+closes. Returning from `main()` is not enough: Python joins its worker threads
+on the way out, and yt-dlp's fragment pool finishes every fragment it was
+handed before it lets go. So when the window closes, `_quit()` cancels the
+child processes, flushes the log and calls `os._exit()` (v1.35.2). Before that,
+closing the window mid-download left a windowless process downloading the
+whole stream, and every click on the icon said "already running".
 
 **4. Cold-start time.** A first launch pays for importing faster-whisper,
 ctranslate2, cv2 and the Google client off disk while the virus scanner reads
@@ -3110,6 +3935,19 @@ doesn't have.
 If pywebview is missing or the native window fails, it falls back to the default
 browser rather than failing: a working browser window beats no app at all.
 
+**Settings that survive a restart** (v1.32.0). The page keeps the theme, the
+language, the edit boxes, the channel profile and the upload choices in
+`localStorage`, and two things threw it away on every launch. pywebview's
+`start()` defaults to `private_mode=True`, which discards storage on exit, and
+`localStorage` belongs to an origin, port included, while the server took a new
+random port each launch. A tester reported "all settings completely reset every
+time". Now `start()` gets `private_mode=False` and `storage_path` set to
+`<settings folder>/webview`, and `_steady_port()` takes the first free port of
+`_STEADY_PORTS` (37211, 37212, 41711, 41712), below the dynamic range Windows
+reserves blocks of for Hyper-V, WSL2 and Docker, falling back to a random port
+only when all four are taken. Checked with two real launches: a value written
+in the first read back in the second.
+
 **Distribution note:** the `.exe` ships via GitHub Release. Pushing source
 changes nothing for people downloading the app, and the onedir and onefile builds
 are separate artifacts — one build run refreshes only one of them.
@@ -3124,6 +3962,15 @@ rule. That is the whole mechanism, and the reason for it is maintenance: a
 colour added to a rule later works in both themes or in neither. It cannot
 work in only one by accident, which is the failure mode of a second stylesheet
 that has to be kept in step by hand.
+
+**The typeface is a token too, and for a sharper reason.** 43 rules set their
+size and weight as `font: 500 14px/1 inherit`. That is not valid CSS: `inherit`
+can't stand in for the family inside the shorthand, and a browser drops the
+whole declaration without a word. So until v1.29.5 every one of those rules was
+drawing at the browser's defaults instead (buttons in 13px Arial, headings at
+21px bold, the step numbers off-centre in their circles), and the stylesheet
+read as if it were working. They now end in `var(--font)`. A bad value in a
+shorthand doesn't fail one part of it; it fails all of it, silently.
 
 Getting there meant pulling out ~180 hardcoded colours first. Three patterns
 were worth naming:
@@ -3249,6 +4096,16 @@ anything new. Both halves are needed: suspending only the current process would
 let the remaining clips start, and gating only the next one would leave the
 current ffmpeg running.
 
+Stopping is the other control, added in v1.29.0. `proc.cancel()` resumes and
+kills every registered child and sets a flag that makes `run()` and `popen()`
+refuse to start another (`Cancelled`). The in-app stages have no child to kill,
+so the job runner checks too: `_update()`, which every stage reports progress
+through, raises `Cancelled` on the worker thread once Stop was pressed (never on
+a request thread printing into the same log). `_attempt` never retries it, and
+the worker records the run as `interrupted` rather than `error`, so it can be
+carried on or deleted. Measured: Stop during a CPU transcription unwound the
+run in about a second.
+
 Two edges worth naming. A child started in the gap between the gate check and
 registration is suspended immediately on registration, so a pause cannot be
 raced. And a job that *ends* while paused clears the gate on its way out —
@@ -3345,6 +4202,25 @@ The staged file is also deleted explicitly after the move rather than trusting
 the move to consume it. `os.replace` is documented to rename, and was observed
 on one volume to satisfy the request by copying and leaving the source — which
 stranded a full-size duplicate next to the exe it had just become.
+
+The relaunch had its own trap, fixed in v1.40.2. A one-file PyInstaller build marks its
+environment so that the same exe, started from inside it, acts as a helper and
+shares the parent's unpacked folder. The new build sits at the same path, so it
+inherited those marks and died before running any of its code: the update
+installed and nothing reopened. `relaunch_env()` sets
+`PYINSTALLER_RESET_ENVIRONMENT=1` so it starts fresh, and
+`CLIPMINT_AFTER_UPDATE=1` so `desktop.py` waits up to 30 seconds for the old
+copy to release the single-instance lock instead of saying "already running".
+
+That alone leaves out everyone on an older version, because the old version
+does the relaunching and its code cannot be changed. So since v1.40.3 the new
+build defends itself. The bootloader decides it is a helper when
+`_PYI_ARCHIVE_FILE` names its own path; `_use_own_mark()` in `build_exe.py`
+renames that variable inside the finished exe to `_CMI_ARCHIVE_FILE`, same
+length, and a mark left by an old version means nothing to it. `desktop.py`
+reads a leftover stock name as "an old version started me" and waits for the
+lock the same way. If a PyInstaller update changes the bootloader so the name
+is not there exactly once, the build stops.
 
 ### What cannot self-update
 
@@ -3453,17 +4329,24 @@ works.
 
 Google's consent screen needs a home page and a privacy policy on a domain it
 can list as authorized, and github.com isn't one. So ClipMint has a small
-GitHub Pages site at <https://klez799.github.io/clipmint/>:
+GitHub Pages site at <https://clipmint.dev/>:
 
 - `site/index.html` is the home page, written by hand.
 - `privacy.html` is rendered from `PRIVACY.md` by `site/build.py` on every
   deploy, so there is one copy of the policy's words and the site can't drift
   from the repo.
+- The home page shows the app's screenshots at most ~1200px wide, so the build
+  writes 1600px WebP copies of the ones it uses (`SHOTS` in `build.py`) with
+  Pillow instead of copying the 2880px PNGs; the page stays under a megabyte of
+  images.
 - `.github/workflows/pages.yml` builds and deploys it whenever `site/`,
   `PRIVACY.md` or the images it uses change.
 
 The in-app privacy link (`EXTERNAL_LINKS["privacy"]`) points at the same page as
-the consent screen, because Google expects the two to match.
+the consent screen, because Google expects the two to match. Since v1.34.1 the
+app also links the home page itself (`EXTERNAL_LINKS["site"]`), from the globe
+in the top bar and the Website row on the welcome card. Both come from
+`SITE_URL` in `version.py`, so a domain move is one line.
 
 ### Why the API, and not a scripted browser
 
@@ -3484,8 +4367,8 @@ saying so rather than hiding it.
 `webbrowser`, in the user's real browser, never the app window: Google refuses
 sign-ins in embedded webviews. The redirect URI is this same local server,
 `http://127.0.0.1:{port}/api/youtube/callback`. Google allows any loopback port
-for a Desktop app client, so it survives the app picking a free port each
-launch.
+for a Desktop app client, so it survives the app landing on a fallback port
+when its usual one is taken.
 
 Two values guard the round trip:
 
@@ -3497,11 +4380,38 @@ Two values guard the round trip:
   that catches the redirect gets nothing.
 
 `access_type=offline` with `prompt=consent` makes Google return a refresh token
-every time, not only on the first consent. The token goes to
-`youtube_token.json` in the config folder, written through a temp file and
-`os.replace`, owner-only where the OS supports it. The page follows the sign-in
+every time, not only on the first consent. `select_account` is in the same
+`prompt`, so connecting a second channel asks which account instead of quietly
+signing in to the one the browser already has. The page follows the sign-in
 by polling `GET /api/youtube` every two seconds until `connect_state` leaves
 `waiting`, because it finishes in a different window.
+
+### Several channels, one list
+
+Since v1.35.0 a profile holds up to ten sign-ins (`MAX_ACCOUNTS`) in
+`youtube_accounts.json`: `{"default": id, "accounts": [...]}`, written through a
+temp file and `os.replace`, owner-only where the OS supports it. An account's
+id is its **channel id**, since the channel is what a person picks between:
+signing in to the same channel again replaces its sign-in instead of adding a
+twin. The single `youtube_token.json` from earlier versions is read once,
+moved into the list as the default, and deleted.
+
+Each account keeps the channel's title, handle and picture. The picture is
+fetched once at sign-in and stored as a `data:` URL (under 200 KB, image types
+only), so the page shows it offline and never loads anything from Google
+itself.
+
+Every upload names an account. `_access_token(account=…)` refreshes that
+sign-in only, the queue carries the account with each item, and the page sends
+it as `account` in `POST …/youtube`. Empty means the default, which is also
+what the upload form starts on and what older callers get.
+
+Picking one is the point of all this, so the page makes the choice hard to
+miss: `ytPicker()` draws every channel as a picture-and-name chip, and the
+upload button reads *Upload to …* or *Schedule on …* with the picked channel's
+name. The last pick is kept in memory for the session, so a batch for a second
+channel doesn't need re-picking, but a fresh launch goes back to the default.
+
 
 Google's consent screen lets people untick individual permissions, so the
 callback checks the granted `scope` string. A sign-in without `youtube.upload`
@@ -3540,8 +4450,9 @@ same shape as the job queue.
 4. **On a 401**, refresh the access token and resend, at most twice.
 5. **A 200/201** carries the video resource.
 
-The same `key` (job and file) can't be uploading twice at once: a second press
-returns the running upload's id. The page polls
+The same `key` (job and file) can't be uploading to the same channel twice at
+once: a second press returns the running upload's id. The same clip going to
+two channels is two uploads. The page polls
 `GET /api/youtube/uploads/{id}` once a second, and the watcher keeps going when
 the panel closes, painting only while that clip is on screen.
 
@@ -3556,8 +4467,11 @@ many are in front of it.
 Some refusals will refuse everything after them too: the channel's upload
 limit for the day, the project's quota, the API switched off, a channel that
 doesn't exist. `UploadError` carries YouTube's `reason`, and when it's one of
-`_HALTING`, `_stop_waiting` fails everything still queued with that same
+`_HALTING`, `_stop_waiting` fails what is still queued with that same
 message. Twenty clips then fail once, with the reason, instead of twenty times.
+A spent quota or a switched-off API (`_PROJECT_WIDE`) belongs to the Google
+project, so every channel's queue stops; the rest are about one channel, so
+only that channel's uploads are stopped and the others carry on.
 
 ### Upload all
 
@@ -3567,6 +4481,8 @@ clips, not a background job:
 - every clip with the title, description and tags it will go up with, all
   editable, and a tick to include or skip it (clips already on YouTube start
   unticked)
+- the channel they go to, as the same picker the single upload has, above
+  everything else
 - one privacy, category and made-for-kids choice for the batch
 - for a schedule, a first time and a gap; each ticked clip's publish time is
   computed in order and shown on its row before anything is sent
@@ -3616,16 +4532,46 @@ not be altered without consent, and a silently shortened title is exactly that.
 Scheduling sets `privacyStatus: private` with `publishAt`, which is how YouTube
 schedules: a private video it makes public at that time.
 
+### Several channels — `profiles.py`
+
+Two testers asked to run more than one channel from one app. A profile owns
+what belongs to a channel: its sign-ins (`youtube_accounts.json`), the logo and its
+corner (`brand/`), the last views check (`youtube_stats.json`), and in the page
+the edit choices (a `localStorage` key per profile). Main is the settings folder
+itself and its settings keep their plain names, so nothing set up before
+profiles moves; every other profile has `profiles/<id>/` and settings named
+`KEY__<id>`. The API keys and the clips stay shared: the keys pay for the work
+whichever channel it is for, and a clip belongs to no channel until uploaded.
+
+Records now say which channel they are about: the upload record stores
+`channel_id`, and so do view counts. That matters at the two places a channel's
+data is dropped. A views check clears only the numbers of the channel it read,
+and a disconnect forgets only that channel's records, with pre-profile records
+(no `channel_id`) counted as Main's. Without it, checking the second channel
+would have wiped the first channel's numbers as "not on this channel".
+
+Since v1.35.0 one profile can hold several channels too, so profiles are for
+channels that want their own logo or edit choices, not the only way to reach a
+second channel. Records from before that carry no `channel_id`, and count as
+the default channel's on Main.
+
+A switch is refused while a run or an upload is going (409): the run would get
+half its clips with one logo, and an upload would refresh its token from
+another channel's file mid-stream.
+
 ### Keeping what YouTube hands back no longer than allowed
 
 Policy III.E.4 caps stored API data at 30 days:
 
-- The channel name and id carry `channel_read_at`. `status()` stops showing
-  them once they're 30 days old and refreshes them on a background thread.
+- Each account's channel name, handle and picture carry `channel_read_at`.
+  `accounts()` stops showing them once they're 30 days old and refreshes them
+  on a background thread, dropping the old copy first so it is gone even if
+  the refresh fails.
 - Each clip's `youtube` record (video id, time, privacy) is swept by
   `JobStore.forget_youtube(only_expired=True)` at the end of `restore()`.
-- `POST /api/youtube/disconnect` revokes the token at Google, deletes it, and
-  runs `forget_youtube()` over every run.
+- `POST /api/youtube/disconnect` revokes a channel's token at Google, deletes
+  it, and runs `forget_youtube()` for that channel's records. With no other
+  channel connected anywhere, that is every record.
 - Each clip's `performance` (view counts, [§16e](#16e-how-the-shorts-did--youtube_statspy-and-performancepy))
   carries `fetched_at`, is refreshed on every check, and goes in the same
   sweep and on the same disconnect.
@@ -3635,7 +4581,9 @@ Policy III.E.4 caps stored API data at 30 days:
 The ranking guesses; this reads back what happened. Two modules, split by
 whether they touch the network.
 
-**`webapp/youtube_stats.py` fetches.** `check(store)`:
+**`webapp/youtube_stats.py` fetches.** `check(store)` runs these steps once per
+connected channel. `match()` is given the channel, so a clip uploaded to a
+different one is left for that channel's turn:
 
 1. `channels.list(mine=true)` for the uploads playlist, then
    `playlistItems.list` in pages of 50 (at most 20 pages): every video's id,
@@ -3790,6 +4738,17 @@ same step, so the app itself never loses track.
 
 Kept because the failure modes are instructive.
 
+**Asking for five clips made one, of the intro.** A tester on the feedback form
+asked for 5 clips and got a single clip of the video's opening. `5 clips of
+0:30-1:00`, `5 clips, 30s - 60s, cut the boring parts` and `cut 5 clips 30s to
+60s each` all came out as one exact cut from 0:30 to 1:00: exact cuts skip
+ranking, so the clip count was never looked at. Two parser rules did it: any
+`cut` in the request turned clip lengths off, leaving `30s - 60s` for the span
+parser, and clock times were always spans, even beside a count. A third
+showed up on the way: without a `cut`, `30s-60s` read as a flat 30 seconds.
+v1.29.1 fixed all three (§8.2). The lesson: when a run
+produces fewer clips than were asked for, check how the request was read first.
+
 **Several exact cuts garbled the rest of the prompt.** `cut 47:02 to 47:34,
 1:31:16 to 1:31:46, … , gameplay only` with five spans rendered webcam-on-top at
 4:5. Each span was removed from the prompt as it was found, using offsets
@@ -3832,6 +4791,23 @@ the overlay was smaller than five face-widths the cam panel filled with
 gameplay and letterbox bars. It now samples eight minutes around the clip,
 takes the face the samples agree on, and fits the crop inside a border found
 from persistent edges. [§7.2](#72-stacked--the-webcam-over-gameplay-layout).
+
+**The update installed, and the app came back invisible.** `proc.py` starts
+every child with `SW_HIDE` so ffmpeg flashes no console, and the updater's
+relaunch went through the same patch. Windows applies that flag to a program's
+first window, so the new build ran with its window hidden, and each click on
+the icon said "already running". Fixed in v1.41.0 in three places: `_hidden()`
+leaves a caller's own `STARTUPINFO` alone and the updater passes one; the new
+build shows its window a second time (`_reveal_window`), because the old version
+does the relaunching; and a second launch brings up the running window instead
+of a message.
+
+**A 16:9 clip was split in two and stretched.** A tester's screenshot showed a
+blurry close-up over a squashed picture, with the caption across the middle. A
+wrong detection had been taken for a webcam, and `gameplay_window` always used
+the source's full height, clamping only the width, so any source narrower than
+the panel was pulled sideways. Fixed in v1.40.4 with `can_split` and a window
+that is always the panel's shape.
 
 **A variety stream's clips were all filed under one game.** The subject was
 named once per run, from the listing, so a stream titled after The Finals
@@ -3914,6 +4890,12 @@ and CPU, and `webapp/__main__.py` prints a warning when you do.
 | `POST /api/jobs/{id}/pause` | Suspend the processes doing the work and hold back the next one |
 | `POST /api/jobs/{id}/resume` | Let them continue |
 
+| `POST /api/jobs/{id}/stop` | End a queued or running run now, keeping what it made. It is left `interrupted`: resumable or deletable |
+| `GET /api/power-off` | Whether the PC shuts down after the queued runs (`when_done`), and whether a shutdown is counting down now (`pending`) |
+| `POST /api/power-off` | `{"on": true}` ticks "shut down when done" for this session of the app; `false` unticks it |
+| `POST /api/power-off/cancel` | Keep it on: take back a shutdown that is counting down, and untick the box |
+| `DELETE /api/jobs/{id}` | Delete a run that is not going: its folder, and its download when the app made it and no other run uses it. Returns `freed_bytes` |
+
 The job snapshot carries `paused`, so a reloaded page agrees with the worker
 rather than guessing from what the button last did.
 
@@ -3923,7 +4905,7 @@ rather than guessing from what the button last did.
 |---|---|
 | `GET /api/version` | The running build's version and platform (`windows`, `mac`, `linux`). Local only, never touches the network, so the number is there when GitHub is not. The page writes it into the masthead, the sidebar, the welcome and credits card and a watermark fixed in the bottom-right corner above every modal, so any screenshot someone sends says which build it came from |
 | `GET /api/update/check` | Asks GitHub for the newest release. Returns `current` / `update` / `ahead` / `unavailable`, and never the download URL |
-| `POST /api/update/install` | Starts the download. Takes no arguments — the server resolves which file to fetch for itself |
+| `POST /api/update/install` | Starts the download. Takes no arguments — the server resolves which file to fetch for itself. Allowed when the check says `update` or `ahead` (going back to the latest release) |
 | `GET /api/update/progress` | Bytes done, total, and state: `downloading` / `verifying` / `ready` / `failed` |
 | `POST /api/update/apply` | Swaps the verified build in and relaunches. The process exits ~1.5s after replying |
 
@@ -3935,7 +4917,14 @@ rather than guessing from what the button last did.
 | `GET /api/fonts/{name}` | One of the bundled caption fonts, so the style picker and the preview show the real type. Only the files a caption preset or `captions.FONTS` names are served |
 | `GET /api/brand` · `GET`/`POST`/`DELETE /api/brand/logo` · `POST /api/brand/corner` | The channel's logo: whether there is one and its corner, the image itself, upload (PNG or JPEG by magic bytes, ≤ 5 MB), removal, and which corner |
 | `PUT /api/jobs/{id}/clips/{file}/captions` | Re-burn a clip's captions from corrected text: retimed onto the heard words, rendered again from the same span with the same edit |
+| `POST /api/settings/gemini-spares` | Replace the spare Gemini keys (one per line; empty removes them). Only their count is ever sent back |
+| `POST /api/settings/any-key` | File a pasted key by whose it is (`config.key_owner`): first Gemini key the main one, another a spare, any other provider's that provider's key. Returns the provider and `role` (`main` / `spare` / `fallback` / `replaced` / `already`), never the key. The failed-run card uses it before **Try again** |
+| `GET /api/sound` · `POST /api/sound/open` | What is in the profile's `music` and `sounds` folders, and opening one (`which`: `music` or `sounds`, never a path) |
+| `GET /api/reactions` · `POST /api/reactions/open` · `GET /api/reactions/file?name=` | The reaction library by mood, opening its folder, and one file for the player's preview (`name` as "tag/file"; anything outside the folder is a 404) |
+| `POST /api/style/match` | Watch an example (`source`: a link, or a path from `/api/upload`) and return the edit settings that copy it, the measurements, a summary and `clip_seconds` |
+| `GET`/`POST /api/profiles` · `POST /api/profiles/{id}/switch` · `PUT`/`DELETE /api/profiles/{id}` | Channel profiles: list and active, create (and switch to), switch, rename, remove. A switch waits for runs and uploads (409); removing one disconnects its YouTube first |
 | `POST /api/settings/pexels` | Store (or, empty, remove) the Pexels key B-roll is fetched with. Kept apart from the model keys: it chooses no provider |
+| `POST /api/settings/pixabay` | Store (or, empty, remove) the Pixabay key, B-roll's fallback library. Whether one is on file comes back from `GET /api/settings` as `keys.pixabay` |
 | `GET /api/settings` | Whether a key exists, which provider, where it came from, ffmpeg presence, available Gemini models with free-tier limits. **Never returns the key itself** |
 | `POST /api/settings` | Save a key / switch provider / pick a model / set a self-imposed daily cap. Gemini models are probe-tested before storing |
 | `GET /api/usage` | Today's spend per provider per model, seconds until reset, whether an OpenAI fallback is ready |
@@ -3945,6 +4934,7 @@ rather than guessing from what the button last did.
 | `GET`/`POST /api/cleanup` | Scan for, then delete, reclaimable source files |
 | `POST /api/reveal` | Show a path in the OS file manager |
 | `POST /api/open-upload` | Open YouTube's upload page (URL hardcoded, not client-steerable) |
+| `POST /api/open-feedback` | Open the feedback form with `?rating=1..5` and this OS pre-filled. The page sends a number, never a URL |
 
 ### Creating work
 
@@ -3953,7 +4943,7 @@ rather than guessing from what the button last did.
 | `POST /api/resolve` | Classify a pasted link: single video, or a channel to pick from |
 | `POST /api/upload` | Accept a dropped video file, return a path to run from |
 | `POST /api/layout/preview` | Parse a layout prompt without running anything — powers the live preview. Takes `aspect_ratio` and `content_kind` picks and `use_llm` (false for the quick keyword reading). Returns the model's `reply`, and `reading: true` when it has not answered within 15s |
-| `POST /api/jobs` | Enqueue a job. Returns immediately with an id. `content_kind` (`stream`, `vlog`, `podcast`, `tutorial`, `other`) beats the prompt's words; omit it or send `auto` to leave it to them |
+| `POST /api/jobs` | Enqueue a job. Returns immediately with an id, or **428** if no LLM key is set. `content_kind` (`stream`, `vlog`, `podcast`, `tutorial`, `sports`, `other`) beats the prompt's words; omit it or send `auto` to leave it to them |
 
 ### Following work
 
@@ -3973,29 +4963,37 @@ rather than guessing from what the button last did.
 | `POST …/clips/{file}/trim` | Re-cut from source at new timestamps, optionally muted |
 | `GET …/clips/{file}/frame` | The frame editor's geometry: source and window size, which panel, where it sits, the webcam, the caption height |
 | `GET …/clips/{file}/still?t=` | One source frame from inside the clip's span, as JPEG, ≤960px wide |
-| `PUT …/clips/{file}/frame` | Place the window (`x`, `y` as 0-1 of its travel) and the captions (`caption_y`), or `auto` / `caption_auto` to hand them back; re-renders from source |
+| `PUT …/clips/{file}/frame` | Place the window (`x`, `y` as 0-1 of its travel) and the captions (`caption_y`), or `auto` / `caption_auto` to hand them back; or mark the webcam (`cam`, fractions of the source; `cam_all` for the whole run, `cam_auto` to search again). Re-renders from source, the rest of the run in the background |
 | `POST …/clips/{file}/save` | Copy out of the working folder into the save location |
 | `DELETE …/clips/{file}` | Delete the clip and its file |
-| `POST /api/jobs/{id}/continue` | Carry on a run the app never finished (distinct from `/resume`, which lifts a pause) |
+| `POST /api/jobs/{id}/continue` | Carry on a run the app never finished (distinct from `/resume`, which lifts a pause). **428** if no LLM key is set |
+| `POST /api/upload-srt` · `DELETE /api/upload-srt` | Use an `.srt` as an uploaded video's transcript, or take it away again |
 | `GET /api/processor` | What video encoding and transcription will run on, and why (`?recheck=true` re-tests the encoders) |
 | `POST /api/processor` | Set `auto`, `gpu` or `cpu`; applies from the next clip, even on a paused run |
-| `POST /api/jobs/{id}/retry` | Run a failed job again from where its caches stop it; `?clips_only=true` re-renders only a finished run's failed clips |
+| `POST /api/jobs/{id}/retry` | Run a failed job again from where its caches stop it; `?clips_only=true` re-renders only a finished run's failed clips. **428** if no LLM key is set (not for `clips_only`) |
 | `POST /api/jobs/{id}/seo` | Write or rewrite upload metadata (`?force=true` to overwrite, `?only={file}` for one clip) |
 | `PUT …/clips/{file}/seo` | Save metadata the user typed — YouTube, Reels and TikTok fields — or a corrected `subject`; renames the mp4 to a new title |
 | `POST /api/jobs/{id}/reveal` | Show a clip in the file manager |
+| `PUT …/clips/{file}/text` | The words across the top: `mode` (`hook` / `title` / `off`) and `text`; `layers`, the clip's own text boxes, and `layers_all` to put them on every clip of the run; re-renders |
+| `PUT …/clips/{file}/zooms` | Zooms placed by hand: `zooms` as `{start, end, level, x, y}`, or `[]` for none. Re-renders, and the choice sticks |
+| `GET …/clips/{file}/action` | Zooms toward the on-screen action in the clip as it is, to start from. Renders nothing |
+| `PUT …/clips/{file}/reaction` | The clip's reaction: `name` as "tag/file" from the library, or `""` to take it off. Re-renders, and the choice sticks |
+| `POST /api/jobs/{id}/post-kit` | Show a clip's file and open TikTok's or Instagram's upload page (`platform`, looked up, never a URL) |
+| `GET /api/post-plan` · `POST /api/jobs/{id}/post-plan` · `DELETE /api/post-plan/{id}` | Planned TikTok and Instagram posts: list (optionally for one clip), add (`file`, `platform`, `at` with a zone), remove |
 
 ### Uploading to YouTube
 
 | Route | Purpose |
 |---|---|
-| `GET /api/youtube` | Which client is in use (`yours` / `builtin` / none), whether a channel is connected and its name, the state of a sign-in in progress, `pinned` when an environment variable sets the client, and the category list. **Never returns a token or secret** |
+| `GET /api/youtube` | Which client is in use (`yours` / `builtin` / none), the connected channels (`accounts`: id, channel id, title, handle, picture, which is the default), the default's name for older callers, the state of a sign-in in progress and the name it connected, `pinned` when an environment variable sets the client, and the category list. **Never returns a token or secret** |
 | `POST /api/youtube/client` | Save the user's Desktop app client from its JSON or a path to it; an empty `client` goes back to the bundled one. Rejects a Web application client |
 | `POST /api/youtube/connect` | Open Google's consent page in the real browser, with PKCE and a loopback redirect |
 | `GET /api/youtube/callback` | Where Google sends the browser back. Checks `state`, exchanges the code, checks the granted scopes, and renders a page saying what happened |
-| `POST /api/youtube/disconnect` | Revoke at Google, delete the token, and forget every clip's upload record and view counts |
+| `POST /api/youtube/default` | Make one connected channel (`account`) the default. 404 when it isn't connected |
+| `POST /api/youtube/disconnect` | Revoke one channel's sign-in at Google (`account`), or every channel's with none named, and forget that channel's upload records and view counts (all of them, when it was the only channel anywhere). 409 while that channel has uploads queued |
 | `GET /api/performance` | Whether YouTube is connected, the last views check, and `performance.analyse()` over every clip: findings, the ranking check, the tuning |
-| `POST /api/performance/check` | Read every clip's views from the channel again, in the background. 409 when not connected |
-| `POST …/clips/{file}/youtube` | Upload one clip in the background with the `title`, `description`, `tags`, `privacy`, `publish_at`, `made_for_kids` and `category` sent. Validated first; returns the upload's status with its `id` |
+| `POST /api/performance/check` | Read every clip's views from every connected channel again, in the background. 409 when not connected |
+| `POST …/clips/{file}/youtube` | Upload one clip in the background with the `title`, `description`, `tags`, `privacy`, `publish_at`, `made_for_kids`, `category` and `account` (the channel; empty for the default) sent. Validated first; returns the upload's status with its `id` |
 | `GET /api/youtube/uploads/{id}` | Bytes sent, size, `state` (`queued` / `starting` / `uploading` / `checking` / `done` / `error`), and the result: video id, privacy, schedule and `kept_private` |
 | `POST /api/youtube/open` | Open an uploaded video in Studio or on YouTube, by a validated id only |
 
@@ -4149,7 +5147,7 @@ how every clip is packaged — and needs no release to reach people.
 ClipMint is free, and stays free. If it saves you time,
 [buy me a coffee](https://buymeacoffee.com/parthbhadana) — it pays for the hours that keep it working.
 
-Built and maintained by me. If you use it, fork it, or ship anything based on
-it, the MIT licence asks one thing in return: keep the copyright notice.
+Built and maintained by me. Use it freely, paid work included. Before you offer a
+competing product built from it, [the licence](LICENSE) says to ask me.
 
 Repository: <https://github.com/kleZ799/clipmint>

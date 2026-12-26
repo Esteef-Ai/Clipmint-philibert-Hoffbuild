@@ -23,10 +23,10 @@ strong enough. I designed, built, shipped and support it alone.
 
 | | |
 |---|---|
-| Releases | 45 since v1.0.0 on 31 Aug 2026, each built by CI for Windows, macOS and Linux |
-| Code | ~19,400 lines of Python, ~6,000 of JavaScript, ~2,700 of CSS |
-| Authorship | 94% of the lines in the tree by `git blame` (started as a fork of a 1,100-line CLI script) |
-| Install | One 224 MB file. No Python, no ffmpeg, nothing else to install |
+| Releases | 81 since v1.0.0 on 31 Aug 2026, each built by CI for Windows, macOS and Linux |
+| Code | ~28,500 lines of Python, ~10,700 of JavaScript, ~4,300 of CSS (app and site) |
+| Authorship | 91% of the lines in the tree by `git blame` (started as a fork of a 1,100-line CLI script) |
+| Install | One 204 MB file. No Python, no ffmpeg, nothing else to install |
 | Cost to the user | Free. Runs on Gemini's or Groq's free tier |
 | Interface | 8 languages |
 
@@ -133,14 +133,14 @@ reported rather than acted on.
 - **YouTube uploads** over OAuth with PKCE and a loopback redirect, in 8 MB
   resumable chunks, so a dropped connection carries on instead of resending
   200 MB.
-- **A fallback ladder for the AI**: Gemini, then Groq, then OpenAI, free before
+- **A fallback ladder for the AI**: Gemini, then Groq, OpenRouter, a local model through Ollama, a custom service, OpenAI and Claude, free before
   paid, switching on a spent quota or an exhausted retry budget, so a busy
   provider at chunk 9 of 12 doesn't throw away a 29-minute transcription.
 
 ## Stack
 
 Python · FastAPI · uvicorn · Pydantic · Server-Sent Events · faster-whisper
-(CTranslate2) · Gemini, Groq and OpenAI APIs, including vision · OpenCV (YuNet)
+(CTranslate2) · Gemini, Groq, OpenAI and Claude APIs, including vision · OpenCV (YuNet)
 · NumPy · ffmpeg filter graphs · NVENC / VideoToolbox / Quick Sync / AMF ·
 yt-dlp · YouTube Data API v3 · OAuth 2.0 + PKCE · pywebview · PyInstaller ·
 GitHub Actions · vanilla JavaScript and CSS (no build step, on purpose)
@@ -150,8 +150,9 @@ Why each one was chosen is in
 
 ## What I'd do differently
 
-- **Tests earlier.** CI checks version consistency and starts every built app,
-  but most of the pipeline is verified by running it on real footage. The
+- **Tests earlier.** There are 15 unit-test files now, and CI checks version
+  consistency and starts every built app, but most of the pipeline is still
+  verified by running it on real footage. The
   speaker-follow evaluation above should be a regression suite, not a one-off.
 - **The Mac build is unverified.** I don't own a Mac. It is built and checked by
   GitHub's macOS runners, and the README says so plainly.
@@ -161,7 +162,7 @@ Why each one was chosen is in
 
 ## Read more
 
-- [README](https://github.com/kleZ799/clipmint#readme): every feature, with screenshots
+- [The guide](https://github.com/kleZ799/clipmint/blob/main/docs/guide.md): every feature, with screenshots
 - [HOW_IT_WORKS.md](https://github.com/kleZ799/clipmint/blob/main/HOW_IT_WORKS.md): the codebase, module by module
 - [CONCEPTS.md](https://github.com/kleZ799/clipmint/blob/main/CONCEPTS.md): the AI/ML and CS concepts behind it
 - [How ClipMint compares](compare.md) with Opus Clip, Klap, Vizard and the open-source alternatives

@@ -21,10 +21,13 @@ The model scores both, and `score` is the blend the rest of the app sorts on.
 import hashlib
 import json
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from . import boundaries, content_kinds, muapi, signals, visual
+from .config import rank_parallel
 from .signals import AudioTrack
 
 
@@ -42,6 +45,7 @@ Choose one:
 - tutorial: showing how to do something, step by step
 - lecture: teaching or explaining a topic
 - commentary: one person reacting to or discussing something they are watching or reading
+- sports: a match, fight, race or game broadcast (UFC, boxing, football, basketball...), its highlights, or a watch-along of one
 - other: none of these
 The transcript samples come from the start, middle and end of the video, and the
 listing is the video's own title and description. Game audio (narration, character
@@ -195,6 +199,36 @@ Hard rules for tutorials:
   without saying what it achieves
 """
 
+SPORTS_VIRALITY_CRITERIA = """
+This transcript is SPORTS: a fight, match, race or game, as a broadcast with
+commentators, a highlights package, or someone watching along. What is said is
+mostly commentary on what is happening, and the crowd is part of the audio.
+
+A sports Short is the PLAY ITSELF. People watch it for the knockout, the goal,
+the buzzer-beater, not for talk about it, so the commentary is a clue to where
+the moment is, not the moment. The commentator's voice jumping ("OH! HE'S
+DOWN!", "WHAT A GOAL"), the crowd erupting and a sudden run of short shouted
+lines are where the action is.
+
+Virality signals to prioritize (ranked by impact):
+1. THE DECISIVE MOMENT - a knockout, submission, goal, game-winner, crash or
+   upset, with the second or two of build-up that makes it land
+2. THE TURNAROUND - a comeback, a reversal, the underdog taking over
+3. SKILL NOBODY EXPECTED - a move, save or finish that looks impossible
+4. RAW EMOTION AFTER - a celebration, a breakdown, a heated reaction, words
+   between opponents, a walk-off
+5. CONTROVERSY - a disputed call, a late hit, a referee moment people argue about
+6. THE CALL - a commentator line that is famous or quotable on its own
+
+Hard rules for sports:
+- The action must be IN the clip. Commentary about something the clip does
+  not show is worth nothing to a stranger, however excited it sounds
+- Keep the build-up short: the rally or exchange that leads to the moment,
+  never the minutes before it
+- SKIP stoppages, replays of something already in the clip, ad breaks, studio
+  analysis, pre-fight hype and anthem or walkout filler
+"""
+
 COLD_OPEN_RULES = """
 HOW A CLIP MUST START - this decides whether it gets shown to anyone at all:
 
@@ -247,6 +281,7 @@ CRITERIA_BY_KIND = {
     content_kinds.VLOG: VLOG_VIRALITY_CRITERIA,
     content_kinds.PODCAST: PODCAST_VIRALITY_CRITERIA,
     content_kinds.TUTORIAL: TUTORIAL_VIRALITY_CRITERIA,
+    content_kinds.SPORTS: SPORTS_VIRALITY_CRITERIA,
     content_kinds.OTHER: VIRALITY_CRITERIA,
 }
 
@@ -413,6 +448,16 @@ def asks_block(asks: Optional[List[Dict]]) -> str:
     """The groups of a mixed request, and how to tag a highlight with one."""
     if not asks:
         return ""
+    if len(asks) == 1:
+        # A single brief (see brief_asks): no groups to list, just a yes or no.
+        return (
+            "\nGive each highlight an \"ask\" field: 1 when it is the kind of "
+            "moment the request above asks for, 0 when it is not. Strong moments "
+            "that do not fit can still be returned with \"ask\": 0; they are used "
+            "only when too few moments fit. If the request says nothing about "
+            "which moments to pick (only layout, length or count), give every "
+            "highlight \"ask\": 1.\n"
+        )
     lines = "\n".join(f"  {i}. {a['count']} clip(s): {a['want']}"
                        for i, a in enumerate(asks, 1))
     return (
@@ -423,6 +468,21 @@ def asks_block(asks: Optional[List[Dict]]) -> str:
         "group it belongs to, or 0 when it fits none. A strong moment that "
         "fits no group can still be returned with \"ask\": 0.\n"
     )
+
+
+def brief_asks(brief: str, asks: Optional[List[Dict]], num_clips: int) -> List[Dict]:
+    """The groups pick() fills first, for a run with a brief.
+
+    A mixed request already has its groups. A single brief becomes one group
+    of its own: every clip, of the kind it describes. Without that, the brief
+    only shaped the model's score, and the measured signals and the judge --
+    neither of which knows what was asked for -- re-ranked loud moments that
+    did not fit it above quiet ones that did.
+    """
+    if asks:
+        return asks
+    brief = (brief or "").strip()
+    return [{"count": int(num_clips), "want": brief}] if brief else []
 
 
 def _brief_text(brief: str) -> str:
@@ -632,7 +692,17 @@ def build_transcript_text(transcript: Dict, chat=None, offset: float = 0.0) -> s
     return "\n".join(line for _, line in lines)
 
 
+def long_video_threshold() -> float:
+    """Length from which a video is split. Shrinks with a smaller chunk size,
+    or a 25-minute video would still go to a small model in one piece."""
+    from .config import chunk_overlap_seconds, chunk_seconds
+    size = chunk_seconds()
+    return min(LONG_VIDEO_THRESHOLD, max(size + chunk_overlap_seconds(), size * 1.5))
+
+
 def chunk_transcript(transcript: Dict) -> List[Dict]:
+    from .config import chunk_overlap_seconds, chunk_seconds
+    CHUNK_SIZE_SECONDS, CHUNK_OVERLAP_SECONDS = chunk_seconds(), chunk_overlap_seconds()
     segments = transcript.get("segments", [])
     duration = transcript.get("duration", segments[-1]["end"] if segments else 0)
     chunks = []
@@ -684,7 +754,10 @@ def call_highlight_api(
     # doesn't have to generate a huge JSON payload (which times out gpt-5-mini).
     target = max(num_clips * 2, 5)
     natural_max = max(2 if is_chunk else 3, int(duration / 90))
-    min_clips = min(target, natural_max, 8)
+    # Eight a request is plenty for ten clips. A run asking for more than ten
+    # needs more candidates out of each chunk, or a one-hour video could never
+    # fill twenty slots however good it was.
+    min_clips = min(target, natural_max, 8 if num_clips <= 10 else 15)
     system = HIGHLIGHT_SYSTEM_PROMPT.format(
         virality_criteria=CRITERIA_BY_KIND.get(content_info.get("kind"), VIRALITY_CRITERIA),
         cold_open_rules=COLD_OPEN_RULES,
@@ -801,8 +874,13 @@ def _checkpoint_fingerprint(duration: float, chunk_count: int, num_clips: int,
     if (brief or "").strip() or asks:
         text = json.dumps([(brief or "").strip(), asks or []], sort_keys=True)
         asked = "|ask" + hashlib.sha1(text.encode("utf-8")).hexdigest()[:10]
+    # Chunk size already moves chunk_count; the overlap does not, and shifts
+    # every boundary. Marked only when changed from the default.
+    from .config import CHUNK_OVERLAP_DEFAULT, chunk_overlap_seconds
+    ov = chunk_overlap_seconds()
+    overlap = "" if ov == CHUNK_OVERLAP_DEFAULT else f"|ov{ov}"
     return (f"v{PROMPT_VERSION}|{duration / 60:.0f}|{chunk_count}|{num_clips}"
-            f"|{length}|{kind}" + ("|chat" if chat else "") + asked)
+            f"|{length}|{kind}" + ("|chat" if chat else "") + asked + overlap)
 
 
 def _load_saved_content(path: Optional[Path], duration: float) -> Optional[Dict]:
@@ -962,7 +1040,7 @@ def get_highlights(
         said += f" - it looked like {content_info['detected_kind']}"
     print(f"[highlights] {said}", flush=True)
 
-    if duration >= LONG_VIDEO_THRESHOLD:
+    if duration >= long_video_threshold():
         chunks = chunk_transcript(transcript)
         print(f"[highlights] long video — splitting into {len(chunks)} chunks", flush=True)
 
@@ -974,14 +1052,12 @@ def get_highlights(
             print(f"[highlights] resuming — {len(done)}/{len(chunks)} chunk(s) "
                   f"already ranked earlier", flush=True)
 
-        all_highlights: List[Dict] = []
-        for i, chunk in enumerate(chunks):
-            offset = chunk.get("_offset", 0)
-            key = str(i)
-            if key in done:
-                all_highlights.extend(done[key])
-                continue
+        todo = [i for i in range(len(chunks)) if str(i) not in done]
+        saving = threading.Lock()
 
+        def rank_chunk(i: int) -> None:
+            chunk = chunks[i]
+            offset = chunk.get("_offset", 0)
             text = build_transcript_text(chunk, chat=chat, offset=offset)
             print(f"[highlights] chunk {i + 1}/{len(chunks)} (offset {offset:.0f}s)", flush=True)
             result = call_highlight_api(text, content_info, chunk["duration"], num_clips=num_clips, is_chunk=True, llm_fn=llm_fn, clip_seconds=clip_seconds, brief=brief, chat_note=chat_note, asks=asks)
@@ -990,14 +1066,36 @@ def get_highlights(
                 h["start_time"] = float(h["start_time"]) + offset
                 h["end_time"] = float(h["end_time"]) + offset
                 ranked.append(h)
-            all_highlights.extend(ranked)
-
             # Written per chunk, not at the end: the whole point is to survive
             # the failure that happens on the *next* one.
-            done[key] = ranked
-            _save_checkpoint(checkpoint_path, fingerprint, done,
-                             content=content_info, duration=duration)
+            with saving:
+                done[str(i)] = ranked
+                _save_checkpoint(checkpoint_path, fingerprint, done,
+                                 content=content_info, duration=duration)
+                print(f"[highlights] {len(done)}/{len(chunks)} chunk(s) ranked", flush=True)
 
+        # Chunks are independent requests, and on a long video they were the
+        # one stage that sat waiting on the network one at a time: a 4-hour
+        # VOD is a dozen chunks, each 20-60s of somebody else's server. A few
+        # at once cuts that to a third without going near a free tier's
+        # per-minute cap. See config.rank_parallel for how many.
+        workers = min(len(todo), rank_parallel())
+        if workers > 1:
+            print(f"[highlights] ranking {len(todo)} chunk(s), {workers} at a time", flush=True)
+        if workers <= 1:
+            for i in todo:
+                rank_chunk(i)
+        else:
+            with ThreadPoolExecutor(max_workers=workers,
+                                    thread_name_prefix="rank-chunk") as ex:
+                # list() re-raises the first chunk that failed. Every chunk
+                # that finished before it is already checkpointed, so Try
+                # again only re-asks for what is missing.
+                list(ex.map(rank_chunk, todo))
+
+        # In chunk order, whichever finished first, so the same answers always
+        # make the same candidates.
+        all_highlights = [h for i in range(len(chunks)) for h in done.get(str(i), [])]
         candidates = dedupe_highlights(all_highlights)
     else:
         text = build_transcript_text(transcript, chat=chat)

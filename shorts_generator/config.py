@@ -64,13 +64,69 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
 # thing no amount of retrying against Google can achieve.
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
-# Philibert: the models on this PC (or a PC sharing them), through the Ollama
-# Philibert runs. Empty finds it; PHILIBERT_URL can be a "Share my models" address.
-PHILIBERT_URL = os.getenv("PHILIBERT_URL", "").strip()
-PHILIBERT_MODEL = os.getenv("PHILIBERT_MODEL", "qwen3:8b")
-PHILIBERT_VISION_MODEL = os.getenv("PHILIBERT_VISION_MODEL", "qwen2.5vl:7b")
-LLM_PROVIDER = os.getenv("LLM_PROVIDER", "philibert").strip().lower()
-LOCAL_WHISPER_MODEL = os.getenv("LOCAL_WHISPER_MODEL", "base")
+
+# OpenRouter is one key in front of hundreds of models from every lab, some of
+# them free. "openrouter/free" is OpenRouter's own router across the free ones,
+# so the default never bills anyone; any model ID from openrouter.ai/models
+# works in its place, paid ones spending the user's OpenRouter credit.
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free")
+
+# Any other service that speaks the OpenAI Chat Completions API -- DeepSeek,
+# or a self-hosted server. Nothing is assumed: the person gives the address,
+# the key and the model name, and the app checks them with one tiny request
+# before saving. There is no default for any of them.
+CUSTOM_BASE_URL = os.getenv("CUSTOM_BASE_URL", "").strip()
+CUSTOM_API_KEY = os.getenv("CUSTOM_API_KEY", "").strip()
+CUSTOM_MODEL = os.getenv("CUSTOM_MODEL", "").strip()
+
+# Where the anonymous launch count goes, if the person says yes (ping.py). Left
+# empty, nothing is sent and the question is never asked. Set this to the
+# address of the receiving worker once it is deployed (see analytics/README.md).
+PING_URL = os.getenv("CLIPMINT_PING_URL", "").strip()
+
+# Claude, through Anthropic's own API. There is no free tier: every request is
+# billed to the user's Anthropic account, so nothing falls back onto it before
+# the free providers have been tried. Opus is the default because ranking is a
+# judgement call; Sonnet and Haiku are a click away in Settings for anyone who
+# would rather pay less.
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
+ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-opus-5-5")
+
+# Ollama runs open models on this computer: no key, no account, nothing sent
+# anywhere. There is no default model on purpose -- the right one depends on
+# what has been pulled and how much memory the GPU has -- so it is set up by
+# choosing one in Settings, which also records that Ollama is wanted at all.
+# OLLAMA_HOST is the variable Ollama itself reads, so a machine already
+# pointed at a server elsewhere needs no second setting.
+OLLAMA_HOST = os.getenv("OLLAMA_HOST", "").strip()
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "").strip()
+# Ollama gives a model a 4k-token window unless asked for more, and quietly
+# drops the start of anything longer. A ranking chunk is about 6-7k tokens,
+# so without this the instructions at the top are what gets cut.
+OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "16384") or 16384)
+
+# More Gemini keys, one per line or comma-separated, tried in order once the
+# main key's day is spent. Each Google project has its own free allowance, so
+# a second key is a second day's worth of runs.
+GEMINI_EXTRA_KEYS = os.getenv("GEMINI_EXTRA_KEYS", "")
+# This build runs on Philibert's models, through the Ollama provider.
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "ollama").strip().lower()
+# small, not base: on a GPU it is faster than base (base spends its time
+# re-decoding where it is unsure), and on a CPU with beam 1 it costs what base
+# with beam 5 used to, with fewer misheard words.
+LOCAL_WHISPER_MODEL = os.getenv("LOCAL_WHISPER_MODEL", "").strip() or "small"
+# How many guesses Whisper weighs per word. 5 on a GPU, where it is nearly
+# free; 1 on a CPU, where 5 doubles the time and changed no word in testing.
+LOCAL_WHISPER_BEAM = os.getenv("LOCAL_WHISPER_BEAM", "").strip()
+
+
+def whisper_beam(device: str) -> int:
+    """The beam size to transcribe with on this device."""
+    try:
+        return max(1, min(10, int(LOCAL_WHISPER_BEAM)))
+    except ValueError:
+        return 5 if device == "cuda" else 1
 LOCAL_WHISPER_DEVICE = os.getenv("LOCAL_WHISPER_DEVICE", "auto")  # auto / cpu / cuda
 LOCAL_OUTPUT_DIR = os.getenv("LOCAL_OUTPUT_DIR", "output")
 
@@ -110,7 +166,9 @@ def require_api_key() -> str:
 def current_provider() -> str:
     """LLM provider, re-read at call time so UI changes take effect live."""
     from . import user_config
-    return (user_config.get("LLM_PROVIDER", LLM_PROVIDER) or "philibert").strip().lower()
+    name = (user_config.get("LLM_PROVIDER", LLM_PROVIDER) or "ollama").strip().lower()
+    # What earlier Philibert builds saved, before ClipMint had Ollama of its own.
+    return "ollama" if name == "philibert" else name
 
 
 def current_processor() -> str:
@@ -129,15 +187,58 @@ def current_model(provider: str) -> str:
         return user_config.get("OPENAI_MODEL", OPENAI_MODEL)
     if provider == "groq":
         return user_config.get("GROQ_MODEL", GROQ_MODEL)
-    if provider == "philibert":
-        return user_config.get("PHILIBERT_MODEL", PHILIBERT_MODEL)
+    if provider == "openrouter":
+        return user_config.get("OPENROUTER_MODEL", OPENROUTER_MODEL)
+    if provider == "custom":
+        return user_config.get("CUSTOM_MODEL", CUSTOM_MODEL)
+    if provider == "anthropic":
+        return user_config.get("ANTHROPIC_MODEL", ANTHROPIC_MODEL)
+    if provider == "ollama":
+        from .local.llm import installed_ollama_model
+        return installed_ollama_model(user_config.get("OLLAMA_MODEL", OLLAMA_MODEL)
+                                      or user_config.get("PHILIBERT_MODEL", ""))
     return user_config.get("GEMINI_MODEL", GEMINI_MODEL)
+
+
+# How much of a long video the model reads in one request. The default suits
+# a cloud model; a small local model on an 8 GB card, or a free tier that
+# answers "request too large", needs less per request. Overlap is the tail
+# shared between neighbours so a moment on a boundary is still read whole.
+CHUNK_MINUTES_DEFAULT = 20
+CHUNK_OVERLAP_DEFAULT = 60
+CHUNK_MINUTES_RANGE = (3, 60)
+CHUNK_OVERLAP_RANGE = (0, 180)
+
+
+def _int_setting(key: str, default: int, lo: int, hi: int) -> int:
+    from . import user_config
+    raw = user_config.get(key, os.getenv(key, ""))
+    try:
+        value = int(float(str(raw).strip()))
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, value))
+
+
+def chunk_seconds() -> int:
+    """Length of each ranking chunk, re-read per run so Settings applies live."""
+    lo, hi = CHUNK_MINUTES_RANGE
+    return _int_setting("CHUNK_MINUTES", CHUNK_MINUTES_DEFAULT, lo, hi) * 60
+
+
+def chunk_overlap_seconds() -> int:
+    """Shared tail between chunks, never more than a third of the chunk."""
+    lo, hi = CHUNK_OVERLAP_RANGE
+    value = _int_setting("CHUNK_OVERLAP_SECONDS", CHUNK_OVERLAP_DEFAULT, lo, hi)
+    return min(value, chunk_seconds() // 3)
 
 
 # Philibert starts its own Ollama on the first free port from 11435; a separately
 # installed Ollama sits on 11434. Philibert's are asked first.
 _OLLAMA_PORTS = list(range(11435, 11456)) + [11434]
-_found_url = ("", 0.0)
+_NOT_FOUND = "http://127.0.0.1:11434"
+_found_host = ("", 0.0)
+_missed_at = 0.0
 
 
 def _ollama_models_on(port: int) -> Optional[int]:
@@ -148,32 +249,52 @@ def _ollama_models_on(port: int) -> Optional[int]:
         return None
 
 
-def philibert_url() -> str:
-    from . import user_config
-    global _found_url
-    saved = (user_config.get("PHILIBERT_URL", PHILIBERT_URL) or "").strip()
-    if saved:
-        return saved.rstrip("/")
+def _find_ollama() -> str:
+    """The Ollama running on this computer, preferring one that has models."""
+    global _found_host, _missed_at
     # Looked up again after a minute: Philibert may restart on another port.
-    url, when = _found_url
+    url, when = _found_host
     if url and time.time() - when < 60:
         return url
+    if time.time() - _missed_at < 5:
+        return _NOT_FOUND
     with ThreadPoolExecutor(len(_OLLAMA_PORTS)) as pool:
         counts = list(pool.map(_ollama_models_on, _OLLAMA_PORTS))
     live = [p for p, n in zip(_OLLAMA_PORTS, counts) if n is not None]
     with_models = [p for p, n in zip(_OLLAMA_PORTS, counts) if n]
     if not live:
-        return "http://127.0.0.1:11435"     # nothing there: the error names this address
+        _missed_at = time.time()
+        return _NOT_FOUND
     url = f"http://127.0.0.1:{(with_models or live)[0]}"
-    if url != _found_url[0]:
+    if url != _found_host[0]:
         print(f"[llm] using the models at {url}", flush=True)
-    _found_url = (url, time.time())
+    _found_host = (url, time.time())
     return url
 
 
-def philibert_vision_model() -> str:
+def ollama_host() -> str:
+    """Where the Ollama server is, as a URL the client can call.
+
+    OLLAMA_HOST is often written the way the server wants it to *listen*
+    ("0.0.0.0", "0.0.0.0:11434", "localhost"), which is not something you can
+    connect to. Turn any of those into a working address.
+    """
     from . import user_config
-    return user_config.get("PHILIBERT_VISION_MODEL", PHILIBERT_VISION_MODEL)
+    raw = (user_config.get("OLLAMA_HOST", OLLAMA_HOST)
+           or user_config.get("PHILIBERT_URL", "") or "").strip().rstrip("/")
+    if not raw:
+        return _find_ollama()
+    if "://" not in raw:
+        raw = "http://" + raw
+    scheme, rest = raw.split("://", 1)
+    host, _, path = rest.partition("/")
+    if host.startswith("0.0.0.0"):
+        host = "127.0.0.1" + host[len("0.0.0.0"):]
+    # Ollama's own rule: no port means 11434, unless it is https behind a proxy.
+    if ":" not in host.rsplit("]", 1)[-1] and scheme != "https":
+        host += ":11434"
+    # Philibert's "Share my models" address carries its key as a path.
+    return f"{scheme}://{host}" + (f"/{path}" if path else "")
 
 
 def _where_we_looked(name: str) -> str:
@@ -220,6 +341,52 @@ def require_groq_key() -> str:
     )
 
 
+def require_openrouter_key() -> str:
+    from . import user_config
+    key = user_config.get("OPENROUTER_API_KEY", OPENROUTER_API_KEY)
+    if key:
+        return key
+    raise RuntimeError(
+        "OPENROUTER_API_KEY is not set. Get one at https://openrouter.ai/keys "
+        "— the free models need no credit." + _where_we_looked("OPENROUTER_API_KEY")
+    )
+
+
+def require_custom_key() -> str:
+    from . import user_config
+    key = user_config.get("CUSTOM_API_KEY", CUSTOM_API_KEY)
+    if key:
+        return key
+    raise RuntimeError(
+        "CUSTOM_API_KEY is not set. Save the key for your own provider in "
+        "Settings, under Custom." + _where_we_looked("CUSTOM_API_KEY")
+    )
+
+
+def require_custom_base_url() -> str:
+    from . import user_config
+    url = (user_config.get("CUSTOM_BASE_URL", CUSTOM_BASE_URL) or "").strip().rstrip("/")
+    if url:
+        return url
+    raise RuntimeError(
+        "CUSTOM_BASE_URL is not set. Enter your provider's address in Settings, "
+        "under Custom, for example https://api.deepseek.com/v1."
+        + _where_we_looked("CUSTOM_BASE_URL")
+    )
+
+
+def require_anthropic_key() -> str:
+    from . import user_config
+    key = user_config.get("ANTHROPIC_API_KEY", ANTHROPIC_API_KEY)
+    if key:
+        return key
+    raise RuntimeError(
+        "ANTHROPIC_API_KEY is not set. Get one at "
+        "https://platform.claude.com/settings/keys — Claude is billed per "
+        "request, there is no free tier." + _where_we_looked("ANTHROPIC_API_KEY")
+    )
+
+
 def require_gemini_key() -> str:
     from . import user_config
     key = user_config.get("GEMINI_API_KEY", GEMINI_API_KEY)
@@ -229,3 +396,82 @@ def require_gemini_key() -> str:
         "GEMINI_API_KEY is not set. Local mode needs a Gemini key when "
         "LLM_PROVIDER=gemini." + _where_we_looked("GEMINI_API_KEY")
     )
+
+
+PROVIDER_LABELS = {"gemini": "Google Gemini", "groq": "Groq", "openrouter": "OpenRouter",
+                   "openai": "OpenAI", "anthropic": "Claude", "ollama": "Philibert",
+                   "custom": "Custom"}
+
+# How each provider's keys begin, most specific first: OpenRouter's and
+# Anthropic's keys also start with OpenAI's "sk-". Google hands out keys in two
+# shapes, the old "AIza..." and the newer "AQ." ones.
+_KEY_PREFIXES = (
+    ("openrouter", ("sk-or-",)),
+    ("anthropic", ("sk-ant-",)),
+    ("openai", ("sk-",)),
+    ("groq", ("gsk_",)),
+    ("gemini", ("AIza", "AQ.")),
+)
+
+
+def key_owner(key: str):
+    """The provider a key plainly belongs to, going by how it starts, or None."""
+    k = (key or "").strip()
+    for name, prefixes in _KEY_PREFIXES:
+        if k.startswith(prefixes):
+            return name
+    return None
+
+
+def misplaced_key(provider: str, key: str):
+    """The provider `key` really belongs to, when that is not `provider`.
+
+    A Gemini key saved as OpenAI's does not fail when it is saved. It fails
+    halfway through a run, as a 401 from OpenAI that never says the key came
+    from Google -- and if OpenAI was only the fallback, the person never chose
+    OpenAI at all. Keys that start some other way are left alone: a provider
+    may change its format, and refusing a good key is worse than this.
+    """
+    # A custom provider's key can look like anyone's (DeepSeek's starts "sk-",
+    # as OpenAI's does), so it is never refused for its shape.
+    if provider == "custom":
+        return None
+    owner = key_owner(key)
+    return owner if owner and owner != provider else None
+
+
+def gemini_keys() -> list:
+    """Every Gemini key to try, the main one first, without repeats.
+
+    Empty when there is no main key: the extras are spares for it, not a
+    replacement, so they never stand in for setting one up.
+    """
+    from . import user_config
+    import re
+
+    main = user_config.get("GEMINI_API_KEY", GEMINI_API_KEY).strip()
+    if not main:
+        return []
+    keys = [main]
+    extra = user_config.get("GEMINI_EXTRA_KEYS", GEMINI_EXTRA_KEYS) or ""
+    for k in re.split(r"[\s,;]+", extra):
+        if k and k not in keys:
+            keys.append(k)
+    return keys
+
+
+# How many ranking chunks of a long video go to the model at once. They are
+# independent requests, so a few at a time turns a dozen sequential waits
+# into four. Three stays well inside every free tier's per-minute allowance
+# (Gemini's smallest is 10 a minute, and one chunk takes 20-60s to answer).
+# Ollama is one at a time: it is this computer's own GPU, and asking it for
+# three answers at once only makes each of them three times slower.
+RANK_PARALLEL_DEFAULT = 3
+RANK_PARALLEL_RANGE = (1, 6)
+
+
+def rank_parallel() -> int:
+    if current_provider() == "ollama":
+        return 1
+    lo, hi = RANK_PARALLEL_RANGE
+    return _int_setting("RANK_PARALLEL", RANK_PARALLEL_DEFAULT, lo, hi)

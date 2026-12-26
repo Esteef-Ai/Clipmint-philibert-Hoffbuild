@@ -9,6 +9,11 @@ platform is installed or used belongs in both.
 
 One file per tag, named exactly after it: `v1.6.0.md` for tag `v1.6.0`.
 
+End every file with the feedback-form line and then the follow line (YouTube with
+`?sub_confirmation=1`, GitHub, LinkedIn, a star ask), as in `v1.32.0.md`, and
+from v1.34.0 on a last line linking [clipmint.dev](https://clipmint.dev/): the
+release page is the one page every downloader reads.
+
 The release workflow uses the matching file as the release body. When there
 isn't one it falls back to GitHub's generated commit list, which is accurate
 but reads like a changelog rather than something written for the person
@@ -37,11 +42,11 @@ that before they do, not after.
 
 And `ClipMint-linux-x86_64`, built inside an Ubuntu 22.04 container so
 the glibc floor is chosen rather than inherited. **Say in the notes that it
-has not been tested on a desktop distribution.** The workflow does more for
+is tested by users, not by me.** The workflow does more for
 this one than for either of the others — it starts the binary, fetches the
 interface out of it, and measures what glibc the unpacked payload actually
-needs — but a container is not a desktop, and nobody has yet made clips with
-it on one.
+needs — but a container is not a desktop, and the only desktop reports so far
+come from a tester on CachyOS.
 
 ## The old StreamToShorts names
 
@@ -61,7 +66,7 @@ gh release view vX.Y.Z -R kleZ799/clipmint --json assets --jq '.assets[] | "\(.n
 
 ## The website and the Google client
 
-`https://klez799.github.io/clipmint/` is deployed by the **Site** workflow, not
+`https://clipmint.dev/` is deployed by the **Site** workflow, not
 by a release. Editing `PRIVACY.md` or anything in `site/` and pushing to `main`
 is the whole update. Google's consent screen links to that site, so keep it up.
 

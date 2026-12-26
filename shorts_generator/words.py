@@ -27,6 +27,7 @@ from . import proc
 _lock = threading.Lock()
 _model = None
 _model_device: Optional[str] = None
+_model_name: Optional[str] = None
 
 # Whisper's own line for "this segment was not speech". A clip of gameplay
 # with nobody talking still comes back with words if nothing filters them,
@@ -35,29 +36,74 @@ _NO_SPEECH = 0.6
 _LOW_LOGPROB = -1.0
 
 
-def _load(device: str):
+# Small models are fine at English and poor at almost everything else: a
+# Spanish or Hindi clip captioned by `base` comes back with every third word
+# wrong, and a caption is the one place a wrong word is burned into the
+# video. Captions only ever hear the clips -- a minute or so each, not the
+# whole source -- so a bigger model costs seconds per clip, not the run.
+# large-v3-turbo on a GPU (the accuracy of large at a fraction of the cost);
+# small on a CPU, where turbo would add a minute a clip.
+_NON_ENGLISH_GPU = "large-v3-turbo"
+_NON_ENGLISH_CPU = "small"
+_SMALLER_THAN_SMALL = ("tiny", "tiny.en", "base", "base.en")
+
+
+def caption_model(language: Optional[str], device: str) -> str:
+    """Which Whisper model hears a clip's words for its captions.
+
+    CAPTION_WHISPER_MODEL, when set, always wins. Otherwise English (and an
+    unknown language) uses the same model as the source transcript, as it
+    always has, and any other language gets a bigger one.
+    """
+    from . import user_config
+    from .config import LOCAL_WHISPER_MODEL
+
+    chosen = user_config.get("CAPTION_WHISPER_MODEL", "").strip()
+    if chosen:
+        return chosen
+    lang = (language or "").strip().lower()
+    if not lang or lang == "en":
+        return LOCAL_WHISPER_MODEL
+    if device == "cuda":
+        return _NON_ENGLISH_GPU
+    return _NON_ENGLISH_CPU if LOCAL_WHISPER_MODEL in _SMALLER_THAN_SMALL else LOCAL_WHISPER_MODEL
+
+
+def _load(device: str, name: Optional[str] = None):
     """The Whisper model on `device`, loaded once for the whole batch."""
-    global _model, _model_device
-    if _model is not None and _model_device == device:
+    global _model, _model_device, _model_name
+    from .config import LOCAL_WHISPER_MODEL
+    name = name or LOCAL_WHISPER_MODEL
+    if _model is not None and _model_device == device and _model_name == name:
         return _model
 
-    from .config import LOCAL_WHISPER_MODEL
-    from .local.transcriber import _register_cuda_dlls
+    from .local.transcriber import _register_cuda_dlls, whisper_model_class
     _register_cuda_dlls()
-    from faster_whisper import WhisperModel  # type: ignore
+    WhisperModel = whisper_model_class()
 
     compute_type = "float16" if device == "cuda" else "int8"
-    _model = WhisperModel(LOCAL_WHISPER_MODEL, device=device, compute_type=compute_type)
-    _model_device = device
+    try:
+        _model = WhisperModel(name, device=device, compute_type=compute_type)
+    except Exception as e:
+        if name == LOCAL_WHISPER_MODEL:
+            raise
+        # A bigger model is downloaded the first time it is used. Offline, or
+        # out of disk, the captions are still worth having from the small one.
+        print(f"[words] could not load the {name} model for captions "
+              f"({str(e).splitlines()[0][:120]}) - using {LOCAL_WHISPER_MODEL}", flush=True)
+        name = LOCAL_WHISPER_MODEL
+        _model = WhisperModel(name, device=device, compute_type=compute_type)
+    _model_device, _model_name = device, name
     return _model
 
 
 def release() -> None:
     """Let go of the model. The next clip loads it again."""
-    global _model, _model_device
+    global _model, _model_device, _model_name
     with _lock:
         _model = None
         _model_device = None
+        _model_name = None
 
 
 def _device() -> str:
@@ -67,12 +113,75 @@ def _device() -> str:
     return device
 
 
-def _listen(path: str, language: Optional[str], device: str) -> List[Dict]:
-    model = _load(device)
+def hear_language(path: str, segments: List[Dict]) -> Optional[str]:
+    """The language spoken in a video whose transcript doesn't say, or None.
+
+    An imported .srt names no language, and its text can't be trusted for one:
+    subtitles are often a translation. So Whisper listens to half a minute at
+    a few places where the transcript says someone is speaking, and the
+    language it is surest of across them wins.
+    """
+    from .local.transcriber import _read_slice
+
+    if not segments:
+        return None
+    # Spread from the first two on: a clear video is settled by those.
+    spots = [round(len(segments) * f) for f in (0.3, 0.7, 0.5, 0.1, 0.9)]
+    starts = [float(segments[min(i, len(segments) - 1)]["start"]) for i in spots]
+    try:
+        sounds = [a for a in (_read_slice(path, s, 30.0) for s in dict.fromkeys(starts))
+                  if len(a) >= 16000]
+    except RuntimeError as e:
+        print(f"[words] could not listen for the language ({e})", flush=True)
+        return None
+    if not sounds:
+        return None
+    try:
+        first = _device()
+    except Exception:
+        first = "cpu"
+    for device in dict.fromkeys((first, "cpu")):
+        votes: Dict[str, float] = {}
+        try:
+            with _lock:
+                model = _load(device)
+                for sound in sounds:
+                    proc.wait_if_paused()
+                    proc.raise_if_cancelled()
+                    lang, sure = model.detect_language(sound)[:2]
+                    votes[lang] = votes.get(lang, 0.0) + float(sure)
+                    if len(votes) == 1 and votes[lang] >= 1.6:
+                        break
+        except proc.Cancelled:
+            raise
+        except Exception as e:  # noqa: BLE001 - costs the captions a guess, not the run
+            print(f"[words] could not hear the language on {device} "
+                  f"({(str(e).splitlines() or [''])[0][:120]})", flush=True)
+            if device == "cuda":
+                from . import accel
+                accel.mark_cuda_failed()
+            continue
+        finally:
+            release()
+        return max(votes, key=votes.get)
+    return None
+
+
+_announced: set = set()
+
+
+def _listen(audio, language: Optional[str], device: str) -> List[Dict]:
+    name = caption_model(language, device)
+    if (name, language) not in _announced:
+        _announced.add((name, language))
+        print(f"[words] captions heard by the {name} model"
+              + (f", in {language}" if language else ""), flush=True)
+    from .config import whisper_beam
+    model = _load(device, name)
     segments, _info = model.transcribe(
-        path,
+        audio,
         language=language,
-        beam_size=5,
+        beam_size=whisper_beam(device),
         word_timestamps=True,
         condition_on_previous_text=False,
     )
@@ -110,13 +219,24 @@ def transcribe_words(path: str, language: Optional[str] = None) -> List[Dict]:
     if lang == "auto":
         lang = None
 
+    from .local.transcriber import read_audio
     with _lock:
+        # Read before the GPU is tried, so a clip with no sound, or a run
+        # stopped here, is not taken for a GPU that failed.
+        try:
+            audio = read_audio(path)
+        except proc.Cancelled:
+            raise
+        except Exception as e:
+            print(f"[words] could not listen to the clip ({str(e).splitlines()[0][:140]})",
+                  flush=True)
+            return []
         try:
             device = _device()
         except Exception:
             device = "cpu"
         try:
-            return _listen(path, lang, device)
+            return _listen(audio, lang, device)
         except ImportError:
             print("[words] faster-whisper is not installed - no captions or cuts",
                   flush=True)
@@ -131,7 +251,7 @@ def transcribe_words(path: str, language: Optional[str] = None) -> List[Dict]:
             print(f"[words] the GPU stopped ({str(e).splitlines()[0][:120]}) - "
                   f"listening on the CPU instead", flush=True)
         try:
-            return _listen(path, lang, "cpu")
+            return _listen(audio, lang, "cpu")
         except Exception as e:
             print(f"[words] could not listen to the clip ({str(e).splitlines()[0][:140]})",
                   flush=True)

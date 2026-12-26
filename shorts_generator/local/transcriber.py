@@ -3,6 +3,8 @@
 Reads a local media file and returns the same shape the highlight generator
 expects: {duration, segments[start, end, text]}.
 """
+import json
+import math
 import os
 import re
 import time
@@ -140,8 +142,9 @@ def _parse_srt_timestamp(value: str) -> float:
     return hours * 3600 + minutes * 60 + seconds + (millis / 1000.0)
 
 
-def _write_srt_cache(media_path: str, transcript: Dict) -> Path:
-    cache_path = _transcript_cache_path(media_path)
+def _write_srt_cache(media_path: str, transcript: Dict,
+                     cache_path: Optional[Path] = None) -> Path:
+    cache_path = cache_path or _transcript_cache_path(media_path)
     lines = []
     for idx, segment in enumerate(transcript.get("segments", []), start=1):
         start = _format_srt_timestamp(float(segment["start"]))
@@ -153,7 +156,44 @@ def _write_srt_cache(media_path: str, transcript: Dict) -> Path:
         lines.append("")
 
     cache_path.write_text("\n".join(lines), encoding="utf-8")
+    _write_language(cache_path, transcript.get("language"))
     return cache_path
+
+
+def _language_path(cache_path: Path) -> Path:
+    return cache_path.with_suffix(".lang")
+
+
+def _write_language(cache_path: Path, language: Optional[str]) -> None:
+    """Keep the language Whisper heard beside the .srt it came from.
+
+    An .srt has nowhere to say it, and the captions need it: left to guess
+    from thirty seconds of game audio, each clip can come back in a language
+    the stream was never in. A note beside the cache survives a reuse.
+    """
+    try:
+        if language:
+            _language_path(cache_path).write_text(str(language), encoding="utf-8")
+        else:
+            # What an earlier transcript heard says nothing about this one.
+            _language_path(cache_path).unlink(missing_ok=True)
+    except OSError:
+        pass        # costs the captions a guess, not the run
+
+
+def remember_language(media_path: str, language: Optional[str]) -> None:
+    """Note the language heard in a video whose transcript came without one."""
+    cache_path = _find_cached_transcript(media_path)
+    if cache_path is not None and language:
+        _write_language(cache_path, language)
+
+
+def _read_language(cache_path: Path) -> Optional[str]:
+    try:
+        v = _language_path(cache_path).read_text(encoding="utf-8").strip().lower()
+        return v if re.fullmatch(r"[a-z]{2,3}(?:-[a-z]+)?", v) else None
+    except OSError:
+        return None
 
 
 def _load_srt_cache(cache_path: Path) -> Dict:
@@ -208,6 +248,254 @@ def _resolve_device() -> str:
     return device
 
 
+# Whisper turns the whole audio into one spectrogram before it decodes a word:
+# 201 complex64 values per 10 ms, about 0.58 GB an hour on top of the samples
+# themselves. A 32-hour stream asked for 17.3 GB in a single array and died
+# with ArrayMemoryError, then again on every retry. So a long source goes
+# through in slices, each read by ffmpeg straight to 16 kHz mono, and memory
+# stays at what half an hour needs however long the video is.
+SLICE_SECONDS = 1800
+
+
+def whisper_model_class():
+    """faster-whisper's WhisperModel, imported without PyAV.
+
+    faster-whisper imports PyAV (`av`) as it loads, and uses it only to open a
+    file it is given by name. PyAV's wheels carry x264 and x265, which are GPL
+    and cannot ship inside this app under its licence, so the builds leave it
+    out. Every caller hands Whisper samples decoded by ffmpeg instead
+    (read_audio), and an empty module stands in for the import. It stands in
+    when running from source too, so both read sound the same way.
+    """
+    import types
+    sys.modules.setdefault("av", types.ModuleType("av"))
+    from faster_whisper import WhisperModel  # type: ignore
+    return WhisperModel
+
+
+def read_audio(media_path: str):
+    """The whole first audio track, as Whisper's float32 16 kHz mono."""
+    import numpy as np
+    r = proc.run(["ffmpeg", "-nostdin", "-v", "error", "-i", media_path,
+                  "-map", "0:a:0", "-vn",
+                  "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+                 capture_output=True)
+    if r.returncode != 0:
+        said = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+        raise RuntimeError(f"ffmpeg could not read the audio: "
+                           f"{said[-1] if said else f'exit status {r.returncode}'}")
+    return np.frombuffer(r.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def _source_seconds(media_path: str) -> float:
+    """How long the source is, or 0 when ffprobe cannot say.
+
+    Read as bytes: ffprobe's messages quote the file name, and decoding a name
+    like "GTA 6 ⧸ 【PS5 PRO】" in the Windows code page crashed the reader.
+    """
+    try:
+        r = proc.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                      "-of", "csv=p=0", media_path], capture_output=True)
+        return float((r.stdout or b"").decode("ascii", "replace").strip() or 0)
+    except (ValueError, OSError):
+        return 0.0
+
+
+def _read_slice(media_path: str, start: float, length: float):
+    """One slice of the first audio track, as Whisper's float32 16 kHz mono."""
+    import numpy as np
+    # Decoding starts a few seconds early and the lead is cut off after the
+    # decoder. Seeking straight to `start` hands the decoder a cold start
+    # wherever the container's index lands it, and that differs between
+    # containers holding the very same track: measured, the Opus track of a
+    # 105-minute video read 120 samples short at 30:00 from its .mkv and not
+    # from the .webm, and AAC differed by a few hundred samples after any seek.
+    # With five seconds to settle, both read the same samples -- which is what
+    # lets the audio-first download stand in for the video (same_sound).
+    lead = min(start, 5.0)
+    r = proc.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{start - lead:.3f}",
+                  "-i", media_path, "-ss", f"{lead:.3f}", "-t", f"{length:.3f}",
+                  "-map", "0:a:0", "-vn",
+                  "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+                 capture_output=True)
+    if r.returncode != 0:
+        said = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+        raise RuntimeError(f"ffmpeg could not read the audio at {_mmss(start)}: "
+                           f"{said[-1] if said else f'exit status {r.returncode}'}")
+    return np.frombuffer(r.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def _sound_digest(media_path: str, total: float) -> Optional[str]:
+    """A digest of exactly the samples transcription would read from this file.
+
+    Not a sample of it: the reads themselves. A long source is read a slice at
+    a time with ffmpeg seeking to each slice (_read_slice), a short one is
+    decoded whole (read_audio), and the two can disagree
+    where a plain decode would not -- a seek into AAC lands a few hundred
+    samples differently in an .m4a than in the same track inside an .mp4,
+    though decoded from the start the two are identical.
+    """
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        if total > SLICE_SECONDS * 1.5:
+            for i in range(math.ceil(total / SLICE_SECONDS)):
+                start = i * SLICE_SECONDS
+                proc.raise_if_cancelled()
+                h.update(_read_slice(media_path, start,
+                                     min(SLICE_SECONDS, total - start)).tobytes())
+        else:
+            h.update(read_audio(media_path).tobytes())
+    except proc.Cancelled:
+        raise
+    except Exception:
+        return None
+    return h.hexdigest()
+
+
+def same_sound(audio_path: str, video_path: str) -> bool:
+    """Would transcribing the video have read exactly the sound transcribed?
+
+    The audio-first download transcribes a separately fetched copy of the
+    stream the video merges in. That transcript stands for the video only if
+    Whisper was given the very same input: both files must be the same length,
+    and every sample transcription reads from one, read the same way, must
+    equal the other's. Anything less and the caller transcribes the video
+    itself, as it always did.
+    """
+    a_len, v_len = _source_seconds(audio_path), _source_seconds(video_path)
+    if a_len <= 0 or v_len <= 0 or abs(a_len - v_len) > 0.05:
+        return False
+    if (a_len > SLICE_SECONDS * 1.5) != (v_len > SLICE_SECONDS * 1.5):
+        return False
+    a = _sound_digest(audio_path, a_len)
+    return a is not None and a == _sound_digest(video_path, v_len)
+
+
+def adopt_transcript(audio_path: str, video_path: str, transcript: Dict) -> Dict:
+    """Make a transcript of the audio-first download the video's own.
+
+    Only after same_sound() said yes. The one figure that came from the file
+    rather than from the samples is the length a sliced transcript reports,
+    which a run over the video reads from the video; it is set to that. Then
+    the transcript is cached beside the video, as a run over it would have
+    left it, and the audio download and its own transcript files go.
+    """
+    out = dict(transcript)
+    total = _source_seconds(video_path)
+    if total > SLICE_SECONDS * 1.5:
+        out["duration"] = total
+    cache_path = _write_srt_cache(video_path, out)
+    print(f"[transcribe/local] the video's sound matches what was transcribed - "
+          f"wrote cache: {cache_path}", flush=True)
+    drop_audio_first(audio_path)
+    return out
+
+
+def drop_audio_first(audio_path: str) -> None:
+    """Delete an audio-first download and the transcript files kept beside it."""
+    stem = os.path.splitext(audio_path)[0]
+    for leftover in (audio_path, stem + ".srt", stem + ".lang", stem + ".partial.json"):
+        try:
+            os.remove(leftover)
+        except OSError:
+            pass
+
+
+def _partial_path(media_path: str) -> Path:
+    """Where finished slices are kept until the whole transcript is written."""
+    return _transcript_cache_path(media_path).with_suffix(".partial.json")
+
+
+def _load_partial(path: Path, total: float) -> Dict:
+    """Slices an earlier attempt finished, if they were cut the same way."""
+    fresh = {"slice": SLICE_SECONDS, "total": total, "model": LOCAL_WHISPER_MODEL,
+             "language": None, "done": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return fresh
+    if (data.get("slice") != SLICE_SECONDS or data.get("model") != LOCAL_WHISPER_MODEL
+            or abs(float(data.get("total", 0)) - total) > 1
+            or not isinstance(data.get("done"), dict)):
+        return fresh
+    return data
+
+
+def _transcribe_in_slices(media_path: str, total: float, kwargs: Dict,
+                          device: str, compute_type: str) -> Dict:
+    """Transcribe a long source half an hour at a time, saving each slice.
+
+    Each finished slice is written beside the transcript cache, so a crash, a
+    stop or a closed app hours into a long stream resumes at the next slice
+    instead of at the start. The language heard in the first slice is kept for
+    the rest when Whisper is sure of it, so one quiet slice of music cannot
+    switch a stream's transcript into another language halfway through.
+    """
+    from ..config import whisper_beam
+    WhisperModel = whisper_model_class()
+
+    partial = _partial_path(media_path)
+    state = _load_partial(partial, total)
+    done = state["done"]
+    count = math.ceil(total / SLICE_SECONDS)
+    print(f"[transcribe/local] {_mmss(total)} of audio - transcribing it in {count} "
+          f"slices of {SLICE_SECONDS // 60} minutes, so memory stays at what one "
+          f"slice needs", flush=True)
+    if done:
+        print(f"[transcribe/local] resuming: {len(done)} of {count} slices were "
+              f"already transcribed", flush=True)
+
+    model = None
+    last_said = 0.0
+    for i in range(count):
+        if str(i) in done:
+            continue
+        start = i * SLICE_SECONDS
+        audio = _read_slice(media_path, start, min(SLICE_SECONDS, total - start))
+        while True:
+            if model is None:
+                model = WhisperModel(LOCAL_WHISPER_MODEL, device=device,
+                                     compute_type=compute_type)
+            try:
+                segments_iter, info = model.transcribe(
+                    **dict(kwargs, audio=audio, beam_size=whisper_beam(device),
+                           language=kwargs.get("language") or state.get("language")))
+                out = []
+                for s in segments_iter:
+                    proc.wait_if_paused()
+                    at = start + float(s.end)
+                    now = time.time()
+                    if now - last_said >= 2.5:
+                        last_said = now
+                        print(f"[transcribe/local] {min(99, int(100 * at / total))}% "
+                              f"- {_mmss(at)} of {_mmss(total)}", flush=True)
+                    out.append({"start": start + float(s.start), "end": at,
+                                "text": (s.text or "").strip()})
+                break
+            except Exception as e:
+                if device != "cuda":
+                    raise
+                from .. import accel
+                accel.mark_cuda_failed()
+                print(f"[transcribe/local] the GPU stopped partway "
+                      f"({str(e).splitlines()[0][:120]}) - finishing on the CPU",
+                      flush=True)
+                device, compute_type, model = "cpu", "int8", None
+        if (not state.get("language") and not kwargs.get("language")
+                and float(getattr(info, "language_probability", 0) or 0) >= 0.8):
+            state["language"] = getattr(info, "language", None)
+        done[str(i)] = out
+        try:
+            partial.write_text(json.dumps(state), encoding="utf-8")
+        except OSError:
+            pass    # costs the resume, not the run
+
+    segments = [seg for i in range(count) for seg in done.get(str(i), [])]
+    return {"duration": total, "segments": segments,
+            "language": kwargs.get("language") or state.get("language")}
+
+
 def transcribe_local(media_path: str, language: Optional[str] = None) -> Dict:
     """Run faster-whisper on a local file path, caching the result as .srt."""
     cache_path = _find_cached_transcript(media_path)
@@ -227,11 +515,12 @@ def transcribe_local(media_path: str, language: Optional[str] = None) -> Dict:
                     f"{cached['duration']:.0f}s of audio",
                     flush=True,
                 )
+                cached["language"] = language or _read_language(cache_path)
                 return cached
 
     try:
         _register_cuda_dlls()   # the import itself resolves CUDA libraries
-        from faster_whisper import WhisperModel  # type: ignore
+        WhisperModel = whisper_model_class()
     except ImportError as e:
         raise RuntimeError(
             "faster-whisper is required for --mode local. Install it with:\n"
@@ -242,12 +531,12 @@ def transcribe_local(media_path: str, language: Optional[str] = None) -> Dict:
     compute_type = "float16" if device == "cuda" else "int8"
     print(f"[transcribe/local] faster-whisper model={LOCAL_WHISPER_MODEL} device={device}", flush=True)
 
-    from ..config import LOCAL_WHISPER_VAD_FILTER, LOCAL_WHISPER_VAD_PARAMETERS
+    from ..config import LOCAL_WHISPER_VAD_FILTER, LOCAL_WHISPER_VAD_PARAMETERS, whisper_beam
 
     transcribe_kwargs = {
         "audio": media_path,
         "language": language,
-        "beam_size": 5,
+        "beam_size": whisper_beam(device),
         "condition_on_previous_text": False,
     }
     if LOCAL_WHISPER_VAD_FILTER:
@@ -255,6 +544,24 @@ def transcribe_local(media_path: str, language: Optional[str] = None) -> Dict:
         transcribe_kwargs["vad_parameters"] = LOCAL_WHISPER_VAD_PARAMETERS
     else:
         transcribe_kwargs["vad_filter"] = False
+
+    total_seconds = _source_seconds(media_path)
+    if total_seconds > SLICE_SECONDS * 1.5:
+        transcript = _transcribe_in_slices(media_path, total_seconds, transcribe_kwargs,
+                                           device, compute_type)
+        print(f"[transcribe/local] {len(transcript['segments'])} segments, "
+              f"{total_seconds:.0f}s of audio", flush=True)
+        cache_path = _write_srt_cache(media_path, transcript)
+        print(f"[transcribe/local] wrote cache: {cache_path}", flush=True)
+        try:
+            _partial_path(media_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+        return transcript
+
+    # Read before the GPU is tried: a file ffmpeg cannot open is not the
+    # GPU's fault, and must not mark it broken.
+    transcribe_kwargs["audio"] = read_audio(media_path)
 
     def _run(dev: str, ct: str):
         """Transcribe end to end on one device, returning finished segments.
@@ -267,7 +574,8 @@ def transcribe_local(media_path: str, language: Optional[str] = None) -> Dict:
         so the retry has to be able to redo the whole thing.
         """
         model = WhisperModel(LOCAL_WHISPER_MODEL, device=dev, compute_type=ct)
-        segments_iter, info = model.transcribe(**transcribe_kwargs)
+        segments_iter, info = model.transcribe(**dict(transcribe_kwargs,
+                                                      beam_size=whisper_beam(dev)))
         # The longest stage by far, and until now it said nothing at all
         # between "transcribing on the CPU" and its result -- half an hour of
         # an app that looks stuck. The segments arrive in order, so each one
@@ -311,7 +619,10 @@ def transcribe_local(media_path: str, language: Optional[str] = None) -> Dict:
 
     duration = float(getattr(info, "duration", 0.0)) or (segments[-1]["end"] if segments else 0.0)
     print(f"[transcribe/local] {len(segments)} segments, {duration:.0f}s of audio", flush=True)
-    transcript = {"duration": duration, "segments": segments}
+    heard = language or (getattr(info, "language", None)
+                         if float(getattr(info, "language_probability", 0) or 0) >= 0.6
+                         else None)
+    transcript = {"duration": duration, "segments": segments, "language": heard}
     cache_path = _write_srt_cache(media_path, transcript)
     print(f"[transcribe/local] wrote cache: {cache_path}", flush=True)
     return transcript

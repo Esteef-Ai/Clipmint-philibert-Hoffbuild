@@ -64,14 +64,14 @@ Google calls this area **Google Auth Platform** (older consoles call it
    - App name: `ClipMint`
    - User support email: your email
    - App logo: optional (adding one means Google has to review your branding)
-   - App home page: `https://klez799.github.io/clipmint/`
-   - Privacy policy: `https://klez799.github.io/clipmint/privacy.html`
-   - Authorized domain: `klez799.github.io`
+   - App home page: `https://clipmint.dev/`
+   - Privacy policy: `https://clipmint.dev/privacy.html`
+   - Authorized domain: `clipmint.dev`
    - Developer contact email: your email
 
-   Use the github.io links, not github.com ones. Google only accepts links
-   on a domain it can list as authorized, and github.com isn't yours to
-   authorize. The site is built from `site/` and `PRIVACY.md` by the **Site**
+   Use the clipmint.dev links, not github.com or github.io ones. Google only
+   accepts links on a domain you own and have verified in Search Console;
+   github.com isn't yours, and it refused github.io as a third-party host. The site is built from `site/` and `PRIVACY.md` by the **Site**
    workflow, so the published policy always matches the repo.
 2. **Audience**
    - User type: **External**
@@ -117,26 +117,45 @@ covers removing both limits.
 3. Click **Connect YouTube**. Your browser opens Google's sign-in.
 4. Pick the **channel** clips should go to. If you have a brand channel, choose
    it here. Allow both permissions.
-5. The browser says **Connected to *your channel***. Go back to ClipMint.
+5. The browser shows a **Connected to *your channel*** page with its picture. Go back to ClipMint.
 
 Then open any clip, press **Boost**, and scroll the **YouTube Shorts** tab to
 **Post it to your channel**:
 
+- **Channel**: every connected channel with its picture and name; the
+  outlined one is where the clip goes
 - **Who can see it**: Public, Scheduled, Unlisted or Private
 - **Goes public at**: shown when Scheduled, in your local time
 - **Category**, and **Made for kids** (YouTube's legal question: answer it
   honestly for each video)
-- **Upload to YouTube**: sends the title, description and tags exactly as they
-  are in the boxes
+- **Upload to *channel***: sends the title, description and tags exactly as
+  they are in the boxes. The button names the channel you picked.
 
 A progress bar follows the upload, even if you close the panel. When it
 finishes, the clip shows **On YouTube** with **Open in Studio** and **Watch**.
 
+**More than one channel:** click **Connect another channel** in the same
+Settings section and pick the other channel's account on Google's page (it asks
+which account every time, so you won't land on the one you already connected).
+Since v1.35.0, each connected channel is listed with its picture, name and
+handle. One is the **Default**, which the upload form starts on; **Make
+default** changes it, and **Disconnect** beside a channel withdraws only that
+one. Up to 10 channels. Upload records and view counts name their channel, so
+disconnecting one forgets only that channel's, and the views check reads every
+connected channel.
+
+For a channel that also wants its own logo or edit choices, use *Settings →
+Channel profile → Add* instead: each profile keeps its own channels and logo,
+and its name is in the top bar, next to **Create**. Switching waits until no
+run or upload is going. Removing a profile withdraws its sign-ins at Google
+first.
+
 **A whole run at once:** press **Upload all** on the run, beside **Rewrite
-titles**. Check or edit each clip's title, description and tags, untick any to
-skip, pick a first publish time and how far apart they go, and press **Upload**.
-They go up one at a time. If YouTube says the channel has hit its daily upload
-limit, the rest stop with that message; run them again tomorrow.
+titles**. Pick the channel at the top, check or edit each clip's title,
+description and tags, untick any to skip, pick a first publish time and how far
+apart they go, and press **Upload**. They go up one at a time. If YouTube says
+the channel has hit its daily upload limit, the rest for that channel stop with
+that message; run them again tomorrow.
 
 ### For everyone who downloads ClipMint: a GitHub secret
 
@@ -196,11 +215,11 @@ uploads can be public.
 **Have these ready:**
 
 - The **project number** (Cloud console → Dashboard)
-- The app's home page: `https://klez799.github.io/clipmint/`
-- The privacy policy: `https://klez799.github.io/clipmint/privacy.html`
+- The app's home page: `https://clipmint.dev/`
+- The privacy policy: `https://clipmint.dev/privacy.html`
 - The source code: `https://github.com/kleZ799/clipmint`
 - **How it uses the API**, in plain words. For example:
-  > ClipMint is a free, open-source desktop app for creators. It cuts their own
+  > ClipMint is a free desktop app for creators. It cuts their own
   > long videos, such as stream VODs and podcasts, into vertical Shorts.
   > When a user presses "Upload to YouTube" on a clip, it calls videos.insert
   > once for that clip with the title, description, tags, category, audience
@@ -227,19 +246,57 @@ policy III.H says they can ask for access to test the app.
 
 Only needed to ship the client to more than 100 people. It asks for:
 
-- **A homepage and privacy policy on a domain you have verified** in Google
-  Search Console. ClipMint's are on `klez799.github.io`: add it as a **URL
-  prefix** property (`https://klez799.github.io/clipmint/`) and verify it with
-  the HTML-tag method, by putting Google's `<meta>` tag in `site/index.html`.
-  If Google's review refuses a github.io address, the fallback is a custom
-  domain (about $10 a year) pointed at the same GitHub Pages site.
+- **A homepage and privacy policy on a domain you own and have verified** in
+  Google Search Console. A github.io address is not enough: on 8 Nov 2026
+  Google's review refused `klez799.github.io` as "a third-party hosting
+  platform where you can't verify that you own your subdomain". ClipMint needs a
+  custom domain pointed at the same GitHub Pages site. That domain is
+  `clipmint.dev` since 4 Dec 2026; see **Moving the site to its own domain**
+  below for how it was set up.
 - **A demo video** (unlisted on YouTube) showing the whole sign-in, the consent
   screen with both scopes, and the features that use each scope
 - **A written justification for each scope.** Use the same text as the audit.
 
-The link in the app (`EXTERNAL_LINKS["privacy"]` in `webapp/server.py`) and the
-one on the consent screen must match. Both point at
-`https://klez799.github.io/clipmint/privacy.html`; change both if the site moves.
+The link in the app and the one on the consent screen must match. The app's
+comes from `SITE_URL` in `shorts_generator/version.py` (plus `privacy.html`),
+which the site build reads too, so the app, the site's own links and the
+sitemap all follow that one line.
+
+#### Moving the site to its own domain
+
+`example.dev` below stands for the domain you bought. Any registrar that lets
+you edit DNS records works.
+
+1. **Point the domain at GitHub Pages.** At the registrar, add four `A`
+   records on the bare domain (`@`): `185.199.108.153`, `185.199.109.153`,
+   `185.199.110.153`, `185.199.111.153`. Optionally add four `AAAA` records:
+   `2606:50c0:8000::153`, `2606:50c0:8001::153`, `2606:50c0:8002::153`,
+   `2606:50c0:8003::153`. Then add a `CNAME` for `www` → `klez799.github.io`.
+2. **Verify the domain with GitHub**, so nobody else can claim it for their
+   Pages site: GitHub → your account Settings → Pages → *Add a domain*, then
+   add the `TXT` record it shows.
+3. **Set it on the repo:** clipmint → Settings → Pages → *Custom domain* →
+   `example.dev`. The site is deployed by a workflow, so a `CNAME` file in the
+   repo does nothing; this setting is what counts. Once the certificate is
+   issued (minutes to an hour), tick **Enforce HTTPS**. From then on
+   `klez799.github.io/clipmint/...` redirects to the new domain, so links in
+   releases already out there keep working.
+4. **Verify it with Google:** Search Console → *Add property* → **Domain**
+   → `example.dev`, then add the `TXT` record it shows. Use the same Google
+   account that owns the Cloud project.
+5. **Change `SITE_URL`** in `shorts_generator/version.py` to
+   `https://example.dev/` and push. The Site workflow rebuilds the pages with
+   the new address; the app picks it up in the next release.
+6. **Update the Cloud Console** (Google Auth Platform → Branding): home page
+   `https://example.dev/`, privacy policy `https://example.dev/privacy.html`,
+   and add `example.dev` under *Authorized domains*. Save.
+7. **Reply to Google's verification email** (the "[Action Needed] OAuth
+   Verification Request Acknowledgement" thread) to say the home page and
+   privacy policy are now on a verified domain you own. Google doesn't look
+   again until you reply.
+8. Update the github.io links in the docs, the README and the website (every
+   `.md` file), and the `pages.yml` header comment. For clipmint.dev all of
+   this was done on 4 Dec 2026.
 
 ---
 
@@ -259,8 +316,8 @@ a checklist.
 | Actions are user-started and clearly YouTube actions (III.C.2, III.I.2) | One clip at a time, from a red **Upload to YouTube** button |
 | User keeps final control; values aren't altered (III.C.3) | Uploads exactly what's in the boxes. Anything YouTube would reject is refused with the reason, never trimmed |
 | Links YouTube's Terms and Google's Privacy Policy (III.A.1, III.A.2.c) | Settings → Post to your channel |
-| Privacy policy with the required contents (III.A.2) | `PRIVACY.md`, published at klez799.github.io/clipmint/privacy.html |
-| Easy revocation, with data deleted (III.D.2.b, III.E.4.g) | **Disconnect** revokes at Google and deletes the token, channel details, upload records and every clip's view counts; a link to Google's permissions page is in the app |
+| Privacy policy with the required contents (III.A.2) | `PRIVACY.md`, published at clipmint.dev/privacy.html |
+| Easy revocation, with data deleted (III.D.2.b, III.E.4.g) | **Disconnect** revokes at Google and deletes the token, channel details, upload records and view counts for that channel (with several profiles, each channel's are its own); removing a profile does the same first; a link to Google's permissions page is in the app |
 | Keeps API data no longer than 30 days (III.E.4) | Channel details refreshed or dropped at 30 days; upload records and view counts swept at startup, view counts refreshed on every check (`webapp/youtube_stats.py`) |
 | Anything worked out from API data is explained, not passed off as YouTube's | The **How your Shorts did** panel says what it compared, how (clips two or more days old, tested against chance), and that it is ClipMint's reading of the numbers. Nothing derived is stored; it is recomputed from the kept numbers each time |
 | Identifies itself honestly (III.D.2.b.2) | App name `ClipMint` on the consent screen; the policy says who makes it |
@@ -274,11 +331,26 @@ and show the panel (and **Check now**) in the demo video, before Google reviews
 it, or the review can fail on a use of the scope nobody explained.
 
 1. Create the project and client (section 1), and **publish** it to production.
-2. Put the github.io home page, privacy policy and authorized domain on the
+2. Put the clipmint.dev home page, privacy policy and authorized domain on the
    **Branding** page (1.3). The site itself is already live.
 3. Record the demo video and submit the audit form (3.1).
-4. Before shipping to more than 100 people: a verified domain and OAuth
-   verification (3.2).
+4. Before shipping to more than 100 people: OAuth verification (3.2). **Google
+   closed that request on 8 Dec 2026** (see the next section).
+
+### Where Google's review stands
+
+Google closed ClipMint's verification request on **8 December 2026**. It won't verify
+an app that can also make clips from YouTube links. A new request would need link
+downloads removed first, leaving files from your own computer. Whether to do that is
+[an open poll](https://github.com/kleZ799/clipmint/issues/44).
+
+Until then ClipMint's own sign-in stays unverified:
+
+- Connecting shows *"Google hasn't verified this app"*. **Advanced → Go to ClipMint**
+  gets past it.
+- A channel on a brand account may show *"This app is blocked"* instead, with no way
+  past. Upload those clips by hand.
+- YouTube can keep an upload private and drop its schedule.
 
 ### The risks, most serious first
 

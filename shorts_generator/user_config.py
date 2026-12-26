@@ -231,8 +231,9 @@ _GUIDE = """ClipMint keeps everything it makes in this folder.
       space -- clips you have already made are untouched. Re-running the same
       video downloads it again.
 
-      output\b-roll holds stock footage fetched from Pexels for B-roll, if
-      you turned that on. Safe to delete; it is fetched again when needed.
+      output\b-roll holds stock footage fetched from Pexels or Pixabay for
+      B-roll, if you turned that on. Safe to delete; it is fetched again when
+      needed.
 
 SAFE TO DELETE
   Anything inside "output". Any run folder inside "shorts" whose clips you no
@@ -265,9 +266,15 @@ def _write_folder_guide() -> None:
 
 
 def has_llm_key() -> bool:
-    provider = (get("LLM_PROVIDER", "philibert") or "philibert").lower()
-    if provider == "philibert":
-        return True     # local models need no key
-    if provider == "openai":
-        return bool(get("OPENAI_API_KEY"))
-    return bool(get("GEMINI_API_KEY"))
+    # Read the way config.current_provider() and the require_*_key() calls
+    # read it, so "has a key" here means ranking will find one.
+    from .config import current_model, current_provider
+    provider = current_provider()
+    if provider == "ollama":
+        # No key: what it needs is a model, chosen or installed.
+        return bool(current_model("ollama"))
+    names = {"openai": "OPENAI_API_KEY", "groq": "GROQ_API_KEY",
+             "openrouter": "OPENROUTER_API_KEY",
+             "anthropic": "ANTHROPIC_API_KEY",
+             "custom": "CUSTOM_API_KEY"}
+    return bool(get(names.get(provider, "GEMINI_API_KEY")))

@@ -30,10 +30,10 @@ from pathlib import Path
 from typing import Optional, Tuple
 
 from . import user_config
-from .version import APP_VERSION, UPDATE_REPO
+from .version import APP_VERSION, FORK_REPO
 
 FILE_NAME = "short-form-algorithms.md"
-REMOTE_URL = (f"https://raw.githubusercontent.com/{UPDATE_REPO}/main/"
+REMOTE_URL = (f"https://raw.githubusercontent.com/{FORK_REPO}/main/"
               f"assets/playbook/{FILE_NAME}")
 ALLOWED_HOST = "raw.githubusercontent.com"
 OVERRIDE_NAME = "playbook.md"
